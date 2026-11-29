@@ -30,7 +30,7 @@ function translateAuthError(err) {
     'auth/user-not-found': 'Nessun account trovato con questa email.',
     'auth/wrong-password': 'Password errata.',
     'auth/email-already-in-use': 'Esiste già un account con questa email.',
-    'auth/weak-password': 'Password troppo debole (minimo 6 caratteri).',
+    'auth/weak-password': 'Password troppo debole (minimo 8 caratteri).',
     'auth/invalid-credential': 'Email o password non corrette.',
     'auth/too-many-requests': 'Troppi tentativi falliti. Riprova più tardi.',
     'auth/network-request-failed': 'Errore di rete. Controlla la connessione.',

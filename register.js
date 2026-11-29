@@ -8,7 +8,7 @@ function translateRegisterError(err) {
   const map = {
     'auth/invalid-email': 'Email non valida.',
     'auth/email-already-in-use': 'Esiste già un account con questa email.',
-    'auth/weak-password': 'Password troppo debole (minimo 6 caratteri).',
+    'auth/weak-password': 'Password troppo debole (minimo 8 caratteri).',
     'auth/network-request-failed': 'Errore di rete. Controlla la connessione.',
   };
   return map[err.code] || ('Errore: ' + err.message);
@@ -60,8 +60,8 @@ document.getElementById('register-form').addEventListener('submit', async (e) =>
     errBox.textContent = 'Compila tutti i campi obbligatori.';
     return;
   }
-  if (pass.length < 6) {
-    errBox.textContent = 'La password deve avere almeno 6 caratteri.';
+  if (pass.length < 8) {
+    errBox.textContent = 'La password deve avere almeno 8 caratteri.';
     return;
   }
   if (pass !== passConfirm) {

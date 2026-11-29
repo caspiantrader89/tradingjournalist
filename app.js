@@ -301,22 +301,64 @@ function safeId(v) { return String(v === undefined || v === null ? '' : v).repla
 
 /* ---------------- numeri e CSV ---------------- */
 
-// Accetta "1.234,56", "1,234.56", "-1 098.52", "12,5", "0".
-// Con un solo separatore, presente una volta, lo considera decimale.
+// Stile numerico del file CSV in import ('comma' = virgola decimale, 'dot' =
+// punto decimale, null = non determinabile). Serve solo a sciogliere i casi
+// ambigui come "1,234" o "1.234", che senza contesto sarebbero sempre decimali.
+let NUM_STYLE = null;
+
+function detectNumberStyle(rows) {
+  let comma = 0, dot = 0;
+  const S = '[-+(]?';
+  const E = '\\)?';
+  const commaEv = [
+    new RegExp('^' + S + '\\d{1,3}(\\.\\d{3})+,\\d+' + E + '$'),   // 1.234,56
+    new RegExp('^' + S + '\\d+,(\\d{1,2}|\\d{4,})' + E + '$'),      // 12,5  1,23456
+    new RegExp('^' + S + '\\d{1,3}(\\.\\d{3}){2,}' + E + '$'),      // 1.234.567
+  ];
+  const dotEv = [
+    new RegExp('^' + S + '\\d{1,3}(,\\d{3})+\\.\\d+' + E + '$'),    // 1,234.56
+    new RegExp('^' + S + '\\d+\\.(\\d{1,2}|\\d{4,})' + E + '$'),    // 12.5  1.23456
+    new RegExp('^' + S + '\\d{1,3}(,\\d{3}){2,}' + E + '$'),        // 1,234,567
+  ];
+  (rows || []).forEach(row => {
+    (row || []).forEach(cell => {
+      if (typeof cell !== 'string') return;
+      const s = cell.replace(/[€$£\s\u00a0\u202f']/g, '').replace(/\u2212/g, '-');
+      if (!s || s.length > 24) return;
+      if (commaEv.some(r => r.test(s))) comma++;
+      else if (dotEv.some(r => r.test(s))) dot++;
+    });
+  });
+  if (comma > 0 && dot === 0) return 'comma';
+  if (dot > 0 && comma === 0) return 'dot';
+  return null;
+}
+
+// Accetta "1.234,56", "1,234.56", "-1 098.52", "12,5", "(123.45)", "0".
+// Con un solo separatore, presente una volta, lo considera decimale, salvo
+// che il file (NUM_STYLE) mostri che quel separatore è quello delle migliaia:
+// "1,234" in un file con punto decimale vale 1234.
 function parseNum(v) {
   if (typeof v === 'number') return v;
   let s = String(v === undefined || v === null ? '' : v).replace(/[\s\u00a0\u202f'€$£]/g, '').replace(/\u2212/g, '-');
   if (!s) return NaN;
+  let negative = false;
+  const acc = s.match(/^\((.+)\)$/);          // negativo contabile
+  if (acc) { negative = true; s = acc[1]; }
   const lastComma = s.lastIndexOf(',');
   const lastDot = s.lastIndexOf('.');
-  if (lastComma !== -1 && lastDot !== -1) {
+  const single = /^([-+]?\d{1,3})([.,])(\d{3})$/.exec(s);
+  if (single && ((single[2] === ',' && NUM_STYLE === 'dot') || (single[2] === '.' && NUM_STYLE === 'comma'))) {
+    s = single[1] + single[3];
+  } else if (lastComma !== -1 && lastDot !== -1) {
     s = lastComma > lastDot ? s.replace(/\./g, '').replace(',', '.') : s.replace(/,/g, '');
   } else if (lastComma !== -1) {
     s = s.indexOf(',') !== lastComma ? s.replace(/,/g, '') : s.replace(',', '.');
   } else if (lastDot !== -1 && s.indexOf('.') !== lastDot) {
     s = s.replace(/\./g, '');
   }
-  return parseFloat(s);
+  const x = parseFloat(s);
+  return negative ? -x : x;
 }
 
 function detectDelimiter(text) {
@@ -424,6 +466,13 @@ const CHANGELOG = [
   ]},
   { version: '1.2.0', date: '2026-08-24', notes: [
     'L\'import CSV ora può leggere anche il capitale iniziale (colonna saldo/balance/capitale) invece di inserirlo solo a mano.'
+  ]},
+  { version: '1.3.0', date: '2026-11-29', notes: [
+    'Drawdown: depositi e prelievi non vengono più contati come drawdown (né lo nascondono).',
+    'Chiusura posizione: controllo della data prima del salvataggio e avviso se il profitto non è calcolabile.',
+    'Import CSV: riconosce il formato numerico del file (es. "1,234" = 1234 nei file con punto decimale), i negativi tra parentesi e rifiuta date inesistenti (es. 31/02).',
+    'Date dei movimenti di conto lette come data locale, senza slittare di un giorno.',
+    'Il valore 0 nei campi % rischio e nelle tolleranze delle strategie non viene più scartato.'
   ]},
 ];
 
@@ -561,7 +610,7 @@ function dashboardRangeActive() {
 
 function inDashboardRange(dateVal) {
   if (!dashboardRangeActive()) return true;
-  const d = (dateVal instanceof Date) ? dateVal : new Date(dateVal);
+  const d = parseMovDate(dateVal);
   if (isNaN(d)) return false;
   if (DASHBOARD_RANGE.from && d < DASHBOARD_RANGE.from) return false;
   if (DASHBOARD_RANGE.to && d > DASHBOARD_RANGE.to) return false;
@@ -689,9 +738,20 @@ updateDisplayModeToggleUI();
   if (toInput) toInput.addEventListener('change', onDateChange);
   updateDashboardRangeUI();
 })();
+// Le date dei movimenti sono "YYYY-MM-DD" (input type=date): new Date() le
+// leggerebbe come UTC e a ovest di UTC slitterebbero al giorno prima. Qui
+// vengono lette come data locale; gli ISO completi dei trade restano invariati.
+function parseMovDate(v) {
+  if (v instanceof Date) return v;
+  const s = String(v === undefined || v === null ? '' : v).trim();
+  const m = s.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (m) return new Date(+m[1], +m[2] - 1, +m[3]);
+  return new Date(s);
+}
+
 function fmtDate(d) {
   if (!d) return '—';
-  const dt = new Date(d);
+  const dt = parseMovDate(d);
   if (isNaN(dt)) return '—';
   return dt.toLocaleDateString('it-IT', { day: '2-digit', month: '2-digit', year: 'numeric' });
 }
@@ -763,7 +823,7 @@ function outcomeOf(t) {
 function buildLedger() {
   const events = [];
   STATE.movements.forEach(m => {
-    events.push({ date: new Date(m.date), delta: m.type === 'DEPOSIT' ? m.amount : -m.amount, kind: 'movement' });
+    events.push({ date: parseMovDate(m.date), delta: m.type === 'DEPOSIT' ? m.amount : -m.amount, kind: 'movement' });
   });
   closedTrades().forEach(t => {
     events.push({ date: new Date(t.closeDate), delta: (t.profit || 0), kind: 'trade' });
@@ -778,7 +838,7 @@ function buildEquityCurve() {
   const points = [{ date: null, label: 'Start', equity: running }];
   events.forEach(e => {
     running += e.delta;
-    points.push({ date: e.date, label: fmtDateShort(e.date), equity: running });
+    points.push({ date: e.date, label: fmtDateShort(e.date), equity: running, delta: e.delta, kind: e.kind });
   });
   return points;
 }
@@ -788,7 +848,7 @@ function buildEquityCurve() {
 function buildDashboardLedger() {
   const events = [];
   STATE.movements.filter(m => inDashboardRange(m.date)).forEach(m => {
-    events.push({ date: new Date(m.date), delta: m.type === 'DEPOSIT' ? m.amount : -m.amount, kind: 'movement' });
+    events.push({ date: parseMovDate(m.date), delta: m.type === 'DEPOSIT' ? m.amount : -m.amount, kind: 'movement' });
   });
   dashboardClosedTrades().forEach(t => {
     events.push({ date: new Date(t.closeDate), delta: (t.profit || 0), kind: 'trade' });
@@ -814,31 +874,49 @@ function buildDashboardEquityCurve() {
   const points = [{ date: null, label: 'Start', equity: running }];
   events.forEach(e => {
     running += e.delta;
-    points.push({ date: e.date, label: fmtDateShort(e.date), equity: running });
+    points.push({ date: e.date, label: fmtDateShort(e.date), equity: running, delta: e.delta, kind: e.kind });
   });
   return points;
 }
 
-function dashboardMaxDrawdown(groupBy) {
-  const pts = buildDashboardEquityCurve().filter(p => p.date);
-  if (!pts.length) return 0;
-  const map = new Map();
+// Un deposito/prelievo cambia l'equity ma non è performance: il picco viene
+// scalato in proporzione (come nei rendimenti ponderati nel tempo), così la
+// % di drawdown resta quella dovuta ai soli trade. Se l'equity prima del
+// movimento era <= 0 la proporzione non esiste e il picco trasla dell'importo.
+function adjustPeakForFlow(peak, p) {
+  const before = p.equity - p.delta;
+  if (before > 0 && p.equity > 0) return peak * (p.equity / before);
+  return peak + p.delta;
+}
+
+// Drawdown massimo (%) calcolato sull'equity a fine giorno/mese, NEUTRO rispetto
+// a depositi e prelievi: un prelievo non è un drawdown e un deposito non ne
+// nasconde uno.
+function flowNeutralMaxDrawdown(pts, baseline, groupBy) {
+  let peak = baseline, maxDd = 0, curKey = null, lastEquity = baseline;
+  const settle = () => {
+    if (curKey === null) return;
+    if (lastEquity > peak) peak = lastEquity;
+    const dd = peak > 0 ? ((peak - lastEquity) / peak) * 100 : 0;
+    if (dd > maxDd) maxDd = dd;
+  };
   pts.forEach(p => {
     const d = p.date;
     const key = groupBy === 'month'
       ? `${d.getFullYear()}-${d.getMonth()}`
       : `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
-    map.set(key, p.equity);
+    if (key !== curKey) { settle(); curKey = key; }
+    if (p.kind === 'movement') peak = adjustPeakForFlow(peak, p);
+    lastEquity = p.equity;
   });
-  const values = Array.from(map.values());
-  values.unshift(dashboardEquityBaseline());
-  let peak = values[0], maxDd = 0;
-  values.forEach(v => {
-    if (v > peak) peak = v;
-    const dd = peak > 0 ? ((peak - v) / peak) * 100 : 0;
-    if (dd > maxDd) maxDd = dd;
-  });
+  settle();
   return maxDd;
+}
+
+function dashboardMaxDrawdown(groupBy) {
+  const pts = buildDashboardEquityCurve().filter(p => p.date);
+  if (!pts.length) return 0;
+  return flowNeutralMaxDrawdown(pts, dashboardEquityBaseline(), groupBy);
 }
 
 function currentCapital() {
@@ -869,23 +947,7 @@ function maxDrawdown(groupBy) {
   // groupBy: 'day' | 'month'
   const pts = buildEquityCurve().filter(p => p.date);
   if (!pts.length) return 0;
-  const map = new Map();
-  pts.forEach(p => {
-    const d = p.date;
-    const key = groupBy === 'month'
-      ? `${d.getFullYear()}-${d.getMonth()}`
-      : `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
-    map.set(key, p.equity); // last value of the period wins
-  });
-  const values = Array.from(map.values());
-  values.unshift(STATE.settings.initialCapital);
-  let peak = values[0], maxDd = 0;
-  values.forEach(v => {
-    if (v > peak) peak = v;
-    const dd = peak > 0 ? ((peak - v) / peak) * 100 : 0;
-    if (dd > maxDd) maxDd = dd;
-  });
-  return maxDd;
+  return flowNeutralMaxDrawdown(pts, STATE.settings.initialCapital, groupBy);
 }
 
 function monthlyPL(trades) {
@@ -1152,7 +1214,7 @@ function renderDashboard() {
 
   if (typeof Chart === 'undefined') {
     console.error('[dashboard] Chart.js non è disponibile (typeof Chart === "undefined"). ' +
-      'Probabile blocco dello script CDN (adblock/Brave Shields/rete offline). I grafici resteranno vuoti, ma tabelle e statistiche funzionano comunque.');
+      'Il file tj-chart.js non è stato caricato (blocco da estensione/adblock, rete o file mancante). I grafici resteranno vuoti, ma tabelle e statistiche funzionano comunque.');
     const warn = document.getElementById('chart-load-warning');
     if (warn) warn.style.display = 'block';
   } else {
@@ -1246,6 +1308,7 @@ function renderDrawdownChart() {
   const pts = buildDashboardEquityCurve().filter(p => p.date);
   let peak = dashboardEquityBaseline();
   const dd = pts.map(p => {
+    if (p.kind === 'movement') peak = adjustPeakForFlow(peak, p); // depositi/prelievi non sono drawdown
     if (p.equity > peak) peak = p.equity;
     return peak > 0 ? -((peak - p.equity) / peak) * 100 : 0;
   });
@@ -1666,7 +1729,7 @@ function renderConto() {
 
   const tbody = document.getElementById('tbl-movements');
   const empty = document.getElementById('movements-empty');
-  const rows = STATE.movements.slice().sort((a, b) => new Date(b.date) - new Date(a.date));
+  const rows = STATE.movements.slice().sort((a, b) => parseMovDate(b.date) - parseMovDate(a.date));
   if (!rows.length) {
     tbody.innerHTML = '';
     empty.style.display = 'block';
@@ -1787,14 +1850,22 @@ window.quickCloseTrade = function (id) {
   document.getElementById('confirm-close-trade').onclick = async () => {
     const price = parseFloat(document.getElementById('modal-close-price').value);
     if (!price) { toast('Inserisci un prezzo valido', true); return; }
+    // Si valida la data PRIMA di toccare il trade: un valore vuoto o non valido
+    // lanciava un errore dopo aver già modificato exitPrice in memoria.
+    const closeDate = new Date(document.getElementById('modal-close-date').value);
+    if (isNaN(closeDate.getTime())) { toast('Inserisci una data di chiusura valida', true); return; }
     t.exitPrice = price;
-    t.closeDate = new Date(document.getElementById('modal-close-date').value).toISOString();
+    t.closeDate = closeDate.toISOString();
     t.status = 'CLOSED';
     t.profit = calcTradeProfit(t);
     await Storage.save(STATE);
     closeModal();
     renderAperte();
-    toast('Posizione chiusa');
+    if (t.profit === null) {
+      toast('Posizione chiusa, ma il profitto non è calcolabile (strumento, lotti o prezzi mancanti): modifica il trade e inseriscilo a mano', true);
+    } else {
+      toast('Posizione chiusa');
+    }
   };
 };
 
@@ -1883,10 +1954,10 @@ function readStrategyModal() {
     description: document.getElementById('modal-s-desc').value.trim(),
     bias: document.getElementById('modal-s-bias').value.trim(),
     struttura: document.getElementById('modal-s-struttura').value.trim(),
-    riskPctFrom: parseFloat(document.getElementById('modal-s-riskfrom').value) || null,
-    riskPctTo: parseFloat(document.getElementById('modal-s-riskto').value) || null,
-    rrFrom: parseFloat(document.getElementById('modal-s-rrfrom').value) || null,
-    rrTo: parseFloat(document.getElementById('modal-s-rrto').value) || null,
+    riskPctFrom: numOrNull('modal-s-riskfrom'),
+    riskPctTo: numOrNull('modal-s-riskto'),
+    rrFrom: numOrNull('modal-s-rrfrom'),
+    rrTo: numOrNull('modal-s-rrto'),
     hoursFrom: document.getElementById('modal-s-hoursfrom').value || '',
     hoursTo: document.getElementById('modal-s-hoursto').value || '',
     checklist: Array.from(document.querySelectorAll('.modal-s-check')).map(el => el.value.trim()).filter(Boolean),
@@ -2042,6 +2113,14 @@ function csvHeaderSignature(headers) {
   return headers.map(h => String(h || '').trim().toLowerCase()).join('|');
 }
 
+// Costruisce la data solo se esiste davvero (niente 31/02 -> 3 marzo, né ore 25).
+function buildValidDate(y, mo, d, h, mi, s) {
+  if (h > 23 || mi > 59 || s > 59) return null;
+  const dt = new Date(y, mo - 1, d, h, mi, s);
+  if (isNaN(dt.getTime()) || dt.getFullYear() !== y || dt.getMonth() !== mo - 1 || dt.getDate() !== d) return null;
+  return dt;
+}
+
 function parseFlexibleDate(raw) {
   if (raw === null || raw === undefined) return null;
   const s = String(raw).trim();
@@ -2053,9 +2132,7 @@ function parseFlexibleDate(raw) {
     let [, yyyy, mm, dd, hh, min, sec] = m;
     yyyy = parseInt(yyyy, 10); mm = parseInt(mm, 10); dd = parseInt(dd, 10);
     hh = hh ? parseInt(hh, 10) : 0; min = min ? parseInt(min, 10) : 0; sec = sec ? parseInt(sec, 10) : 0;
-    if (mm < 1 || mm > 12 || dd < 1 || dd > 31) return null;
-    const d = new Date(yyyy, mm - 1, dd, hh, min, sec);
-    return isNaN(d.getTime()) ? null : d;
+    return buildValidDate(yyyy, mm, dd, hh, min, sec);
   }
 
   // dd/mm/yyyy, dd-mm-yyyy, dd.mm.yyyy (Italian/European), optional time HH:mm(:ss)
@@ -2071,9 +2148,7 @@ function parseFlexibleDate(raw) {
     } else if (mm > 12 && dd <= 12) {
       [dd, mm] = [mm, dd]; // was actually mm/dd/yyyy
     }
-    if (dd < 1 || dd > 31 || mm < 1 || mm > 12) return null;
-    const d = new Date(yyyy, mm - 1, dd, hh, min, sec);
-    return isNaN(d.getTime()) ? null : d;
+    return buildValidDate(yyyy, mm, dd, hh, min, sec);
   }
 
   // Fallback: let the browser try (covers e.g. "Aug 23 2026" etc.)
@@ -3059,6 +3134,11 @@ document.getElementById('btn-confirm-import').addEventListener('click', () => {
 });
 
 async function runCsvImport(mode) {
+  NUM_STYLE = detectNumberStyle(csvRows);
+  try { return await runCsvImportInner(mode); } finally { NUM_STYLE = null; }
+}
+
+async function runCsvImportInner(mode) {
   const mapping = Array.from(document.querySelectorAll('.csv-map-select')).map(s => s.value);
 
   // Ricorda la mappatura scelta a mano per file con la stessa identica
@@ -3341,6 +3421,12 @@ function updateRDisplay() {
   document.getElementById('f-r-display').value = r !== null && isFinite(r) ? fmtNum(r, 2) + 'R' : '';
 }
 
+// Numero da un input, oppure null se vuoto/non valido (lo 0 resta 0).
+function numOrNull(id) {
+  const v = parseFloat(document.getElementById(id).value);
+  return isNaN(v) ? null : v;
+}
+
 function readTradeForm() {
   return {
     direction: document.getElementById('seg-direction').dataset.value || 'BUY',
@@ -3355,7 +3441,7 @@ function readTradeForm() {
     tpPrice: parseFloat(document.getElementById('f-tp').value) || null,
     currentPrice: parseFloat(document.getElementById('f-current-price').value) || null,
     strategy: document.getElementById('f-strategy').value.trim(),
-    riskPct: parseFloat(document.getElementById('f-risk-pct').value) || null,
+    riskPct: numOrNull('f-risk-pct'),
     profit: document.getElementById('f-profit').value !== '' ? parseFloat(document.getElementById('f-profit').value) : null,
     flag: document.getElementById('f-flag-swatches').dataset.value || '',
     link1: document.getElementById('f-link1').value.trim(),
@@ -3549,7 +3635,7 @@ document.getElementById('btn-add-movement').addEventListener('click', () => {
       id: uid(),
       type: document.getElementById('modal-seg-type').dataset.value,
       amount,
-      date: document.getElementById('modal-mov-date').value || new Date().toISOString(),
+      date: document.getElementById('modal-mov-date').value || toDatetimeLocal(new Date()).slice(0, 10),
       note: document.getElementById('modal-mov-note').value.trim(),
     });
     await Storage.save(STATE);
