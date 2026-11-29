@@ -37,7 +37,7 @@ button{font:inherit;font-weight:700;border:0;border-radius:12px;padding:10px 16p
 button.g{background:transparent;color:var(--ink);border:1px solid var(--line);font-weight:500}
 button:hover{filter:brightness(1.12)}
 .chart{position:relative;background:var(--plot);border:1px solid var(--line);border-radius:18px;overflow:hidden}
-canvas{display:block;width:100%;height:480px;touch-action:none}
+canvas{display:block;width:100%;height:480px;touch-action:pan-y}
 @media(max-width:600px){canvas{height:380px}}
 #tip{position:absolute;pointer-events:none;background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:6px 10px;font-size:.8rem;display:none;line-height:1.4;white-space:nowrap}
 .legend{display:flex;gap:16px;flex-wrap:wrap;padding:10px 4px 0;color:var(--mute);font-size:.82rem}
@@ -124,7 +124,7 @@ function sim(){
   for(var l=0;l<P.L;l++){
     var a=new Float64Array(P.n+1),e=P.eq,pk=e,dd=0,dde=0,w=0,lo=0;a[0]=e;mean[0]+=e/P.L;
     for(var t=1;t<=P.n;t++){
-      var rs=P.pct?e*P.risk/100:P.risk;
+      var rs=P.pct?e*P.risk/100:Math.min(P.risk,e);
       if(Math.random()<P.p){e+=rs*P.r;w++;lo=0;if(w>maxW)maxW=w}else{e-=rs;lo++;w=0;if(lo>maxL)maxL=lo}
       if(e<0)e=0;a[t]=e;mean[t]+=e/P.L;if(e>pk)pk=e;
       var d=pk>0?(pk-e)/pk:0;if(d>dd){dd=d;dde=pk-e}
@@ -224,8 +224,8 @@ sim();
 <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js"></script>
-<script src="firebase-config.js"></script>
-<script src="cookie-consent.js"></script>
-<script src="multiverso-data.js"></script>
+<script src="firebase-config.js?v=20261129c"></script>
+<script src="cookie-consent.js?v=20261129c"></script>
+<script src="multiverso-data.js?v=20261129c"></script>
 </body>
 </html>

@@ -219,7 +219,14 @@
     const pnlColor = data.pnl > 0 ? COLORS.green : (data.pnl < 0 ? COLORS.red : COLORS.text);
     const pnlText = moneyOrPct(data.pnl, { signed: true });
     c.fillStyle = pnlColor;
-    c.font = `700 ${W * 0.11}px 'Space Grotesk', sans-serif`;
+    // il font si riduce finché l'importo sta nella larghezza (importi lunghi uscivano dai bordi)
+    let pnlSize = W * 0.11;
+    const pnlMaxW = W - 2 * padX;
+    c.font = `700 ${pnlSize}px 'Space Grotesk', sans-serif`;
+    while (pnlSize > W * 0.04 && c.measureText(pnlText).width > pnlMaxW) {
+      pnlSize -= W * 0.004;
+      c.font = `700 ${pnlSize}px 'Space Grotesk', sans-serif`;
+    }
     c.fillText(pnlText, centerX, valueY + W * 0.09);
   }
 
@@ -368,7 +375,15 @@
 
   function render() {
     const { w, h } = FORMATS[currentFormat];
-    if (document.fonts && document.fonts.ready) {
+    if (document.fonts && document.fonts.load) {
+      // i font usati nel canvas vanno richiesti esplicitamente: "fonts.ready" aspetta solo
+      // quelli già usati dal DOM, e al primo disegno si vedeva il font di ripiego
+      Promise.all([
+        document.fonts.load("700 40px 'Space Grotesk'"),
+        document.fonts.load("600 20px 'Inter'"),
+        document.fonts.load("500 20px 'Inter'"),
+      ]).catch(() => {}).then(() => drawCard(w, h));
+    } else if (document.fonts && document.fonts.ready) {
       document.fonts.ready.then(() => drawCard(w, h));
     } else {
       drawCard(w, h);
@@ -490,7 +505,7 @@
         document.body.appendChild(a);
         a.click();
         a.remove();
-        URL.revokeObjectURL(url);
+        setTimeout(() => URL.revokeObjectURL(url), 2000); // revoca immediata = download vuoto su alcuni browser
         msg.style.color = 'var(--green, #33C48B)';
         msg.textContent = 'Immagine scaricata.';
       }, 'image/png');

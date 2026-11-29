@@ -487,9 +487,10 @@ function uid() { return Math.random().toString(36).slice(2, 10) + Date.now().toS
 function fmtMoney(v, opts = {}) {
   const cur = (STATE && STATE.settings.currency) || 'EUR';
   if (v === null || v === undefined || isNaN(v)) return '—';
-  const sign = v > 0 ? '+' : '';
+  const isZero = Math.round(Math.abs(v) * 100) === 0; // -0,004 si arrotonda a 0,00: niente segno
   const formatted = new Intl.NumberFormat('it-IT', { style: 'currency', currency: cur, minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(Math.abs(v));
-  return (opts.signed ? (v < 0 ? '-' : (v > 0 ? '+' : '')) : (v < 0 ? '-' : '')) + formatted;
+  if (isZero) return formatted;
+  return (opts.signed ? (v < 0 ? '-' : '+') : (v < 0 ? '-' : '')) + formatted;
 }
 function fmtNum(v, dec = 2) {
   if (v === null || v === undefined || isNaN(v)) return '—';
@@ -526,7 +527,11 @@ function updateCurrencySymbols() {
    share card), così il toggle nella sidebar vale davvero "su tutto".
    ------------------------------------------------------------------------------- */
 const DISPLAY_MODE_KEY = 'tj_display_mode';
-let DISPLAY_MODE = (localStorage.getItem(DISPLAY_MODE_KEY) === 'percent') ? 'percent' : 'currency';
+let DISPLAY_MODE = 'currency';
+try { if (localStorage.getItem(DISPLAY_MODE_KEY) === 'percent') DISPLAY_MODE = 'percent'; } catch (e) { /* storage bloccato: default */ }
+
+// true se il valore è presente (0 incluso: è un valore valido, non "assente")
+function hasV(v) { return v !== null && v !== undefined && v !== ''; }
 
 function pctBase() {
   return (STATE && STATE.settings && STATE.settings.initialCapital) || 0;
@@ -541,8 +546,10 @@ function fmtMoneyOrPercent(v, opts = {}) {
     const base = pctBase();
     if (!base) return fmtMoney(v, opts); // nessun capitale iniziale: niente base per calcolare la %
     const pct = (v / base) * 100;
-    const sign = opts.signed ? (pct > 0 ? '+' : (pct < 0 ? '-' : '')) : (pct < 0 ? '-' : '');
-    return sign + fmtNum(Math.abs(pct), opts.pctDec !== undefined ? opts.pctDec : 2) + '%';
+    const pdec = opts.pctDec !== undefined ? opts.pctDec : 2;
+    const pZero = Math.round(Math.abs(pct) * Math.pow(10, pdec)) === 0;
+    const sign = pZero ? '' : (opts.signed ? (pct > 0 ? '+' : '-') : (pct < 0 ? '-' : ''));
+    return sign + fmtNum(Math.abs(pct), pdec) + '%';
   }
   return fmtMoney(v, opts);
 }
@@ -1125,6 +1132,7 @@ function hourlyStats(trades) {
   const map = {};
   for (let h = 0; h < 24; h++) map[h] = { trades: 0, pnl: 0 };
   (trades || closedTrades()).forEach(t => {
+    if (!t.openDate) return; // new Date(null) = 1970 -> finirebbe nel bucket delle 01:00
     const d = new Date(t.openDate);
     if (isNaN(d)) return;
     const h = d.getHours();
@@ -1194,7 +1202,12 @@ function renderDashboard() {
   const ddDay = dashboardMaxDrawdown('day');
 
   document.getElementById('sidebar-capital').textContent = fmtLevelOrPercent(cap);
-  document.getElementById('hero-equity-num').textContent = fmtEquityHeadline(cap);
+  let headlineEq = cap;
+  if (dashboardRangeActive()) {
+    const curve = buildDashboardEquityCurve();
+    if (curve.length) headlineEq = curve[curve.length - 1].equity; // fine periodo, coerente col grafico
+  }
+  document.getElementById('hero-equity-num').textContent = fmtEquityHeadline(headlineEq);
 
   const chips = [
     { label: 'Capitale attuale', value: fmtLevelOrPercent(cap), delta: dashboardRangeActive() ? 'da sempre, non filtrato per periodo' : null },
@@ -1854,6 +1867,7 @@ window.quickCloseTrade = function (id) {
     // lanciava un errore dopo aver già modificato exitPrice in memoria.
     const closeDate = new Date(document.getElementById('modal-close-date').value);
     if (isNaN(closeDate.getTime())) { toast('Inserisci una data di chiusura valida', true); return; }
+    if (t.openDate && closeDate.getTime() < new Date(t.openDate).getTime()) { toast('La chiusura non può precedere l\'apertura', true); return; }
     t.exitPrice = price;
     t.closeDate = closeDate.toISOString();
     t.status = 'CLOSED';
@@ -1897,8 +1911,8 @@ function renderStrategie() {
       <div class="tag-row">
         ${s.bias ? `<span class="tag">Bias: ${esc(s.bias)}</span>` : ''}
         ${s.struttura ? `<span class="tag">Struttura: ${esc(s.struttura)}</span>` : ''}
-        ${(s.riskPctFrom || s.riskPctTo) ? `<span class="tag">Rischio: ${esc(s.riskPctFrom ?? '?')}–${esc(s.riskPctTo ?? '?')}%</span>` : ''}
-        ${(s.rrFrom || s.rrTo) ? `<span class="tag">R:R: ${esc(s.rrFrom ?? '?')}–${esc(s.rrTo ?? '?')}</span>` : ''}
+        ${(hasV(s.riskPctFrom) || hasV(s.riskPctTo)) ? `<span class="tag">Rischio: ${esc(s.riskPctFrom ?? '?')}–${esc(s.riskPctTo ?? '?')}%</span>` : ''}
+        ${(hasV(s.rrFrom) || hasV(s.rrTo)) ? `<span class="tag">R:R: ${esc(s.rrFrom ?? '?')}–${esc(s.rrTo ?? '?')}</span>` : ''}
         ${(s.hoursFrom || s.hoursTo) ? `<span class="tag">Orario: ${esc(s.hoursFrom ?? '?')}–${esc(s.hoursTo ?? '?')}</span>` : ''}
       </div>
       ${(s.checklist && s.checklist.length) ? `
@@ -2179,12 +2193,15 @@ function guessMapping(header) {
   if (h.includes('apertura') || (h.includes('open') && hasDateWord)) return 'openDate';
   if (h.includes('chiusura') || (h.includes('close') && hasDateWord)) return 'closeDate';
 
+  if ((h.includes('entry') || h.includes('entrata')) && hasDateWord) return 'openDate';
+  if ((h.includes('exit') || h.includes('uscita')) && hasDateWord) return 'closeDate';
+
   if (h.includes('lott') || h.includes('lot') || h.includes('volume') || h.includes('size')) return 'lots';
   if (h.includes('entrata') || h.includes('entry')) return 'entryPrice';
   if (h.includes('uscita') || h.includes('exit')) return 'exitPrice';
   if (clean === 'sl' || h.includes('stop')) return 'slPrice';
   if (clean === 'tp' || h.includes('target') || h.includes('take')) return 'tpPrice';
-  if (h.includes('profit') || h.includes('utile') || h.includes('guadagn') || h.includes('pl') || h.includes('p&l') || h.includes('risultato')) return 'profit';
+  if (h.includes('profit') || h.includes('utile') || h.includes('guadagn') || /(^|[^a-z])pl([^a-z]|$)/.test(h) || h.includes('p&l') || h.includes('risultato')) return 'profit';
   if (h.includes('strateg')) return 'strategy';
   if (h.includes('note') || h.includes('comment') || h.includes('commento')) return 'notes';
   return '';
@@ -2852,17 +2869,39 @@ function csvTextToRows(text) {
   return splitCsv(text);
 }
 
+// Le celle data di Excel sono numeri seriali (es. 45123.5): senza conversione
+// finirebbero nell'import come "45123.5" e il parser date le scarterebbe.
+// Le trasformiamo in testo "aaaa-mm-gg hh:mm:ss", che parseFlexibleDate riconosce.
+function xlsxDatesToText(sheet) {
+  if (!sheet || !XLSX.SSF || !XLSX.SSF.is_date || !XLSX.SSF.parse_date_code) return;
+  const pad = (n) => String(n).padStart(2, '0');
+  Object.keys(sheet).forEach(addr => {
+    if (addr[0] === '!') return;
+    const c = sheet[addr];
+    if (!c || c.t !== 'n' || !c.z || typeof c.v !== 'number') return;
+    let isDate = false;
+    try { isDate = XLSX.SSF.is_date(c.z); } catch (e) { isDate = false; }
+    if (!isDate) return;
+    const d = XLSX.SSF.parse_date_code(c.v);
+    if (!d || !d.y) return;
+    c.t = 's';
+    c.v = `${d.y}-${pad(d.m)}-${pad(d.d)} ${pad(d.H || 0)}:${pad(d.M || 0)}:${pad(Math.floor(d.S || 0))}`;
+    delete c.w;
+  });
+}
+
 function handleXlsxFile(file) {
   const reader = new FileReader();
   reader.onload = (e) => {
     let workbook;
     try {
-      workbook = XLSX.read(e.target.result, { type: 'array' });
+      workbook = XLSX.read(e.target.result, { type: 'array', cellNF: true });
     } catch (err) {
       toast('Impossibile leggere il file xlsx', true);
       return;
     }
     const sheet = workbook.Sheets[workbook.SheetNames[0]];
+    xlsxDatesToText(sheet);
     // raw:true evita che SheetJS formatti i numeri con separatori delle
     // migliaia / spazio dopo il segno meno (es. "-1 098.52"), che romperebbe
     // il parseFloat più avanti nella pipeline di import.
@@ -3171,10 +3210,11 @@ async function runCsvImportInner(mode) {
   const notesColIdx = mapping.indexOf('notes');
   const isBalanceRow = (row) => directionColIdx !== -1 && /^(balance|saldo|deposit|prelievo|withdraw)/i.test((row[directionColIdx] || '').trim());
 
-  if (mode === 'replace') {
-    STATE.trades = STATE.trades.filter(t => t.source !== 'import');
-    STATE.movements = STATE.movements.filter(m => m.source !== 'import');
-  }
+  // I nuovi dati si costruiscono in array separati: lo STATE viene toccato solo
+  // alla fine e solo se il file ha prodotto qualcosa (altrimenti "Sostituisci"
+  // con una mappatura sbagliata cancellerebbe lo storico importato).
+  const newTrades = [];
+  const newMovements = [];
 
   let imported = 0;
   let importedMovements = 0;
@@ -3185,7 +3225,7 @@ async function runCsvImportInner(mode) {
       if (isNaN(amount) || amount === 0) return; // niente importo utilizzabile, riga saltata
       const rawDate = (closeDateColIdx !== -1 && row[closeDateColIdx]) ? row[closeDateColIdx] : (openDateColIdx !== -1 ? row[openDateColIdx] : '');
       const d = parseFlexibleDate(rawDate);
-      STATE.movements.push({
+      newMovements.push({
         id: uid(),
         type: amount >= 0 ? 'DEPOSIT' : 'WITHDRAW',
         amount: Math.abs(amount),
@@ -3219,23 +3259,44 @@ async function runCsvImportInner(mode) {
       const computed = calcTradeProfit(t);
       if (computed !== null) t.profit = computed;
     }
-    STATE.trades.push(t);
+    newTrades.push(t);
     imported++;
   });
 
-  if (importedCapital !== null) {
+  if (imported + importedMovements === 0) {
+    toast('Nessuna operazione importata: controlla la mappatura delle colonne (serve almeno lo strumento). I dati esistenti non sono stati toccati.', true);
+    return;
+  }
+
+  if (mode === 'replace') {
+    STATE.trades = STATE.trades.filter(t => t.source !== 'import');
+    STATE.movements = STATE.movements.filter(m => m.source !== 'import');
+  }
+  newTrades.forEach(t => STATE.trades.push(t));
+  newMovements.forEach(m => STATE.movements.push(m));
+
+  // In "Aggiungi" il capitale iniziale già impostato non si tocca: quello del file
+  // è il saldo prima della riga più vecchia del file, e sovrascriverlo contava
+  // due volte i trade già presenti. Si imposta solo se manca.
+  let capitalApplied = false;
+  if (importedCapital !== null && (mode === 'replace' || !STATE.settings.initialCapital)) {
     STATE.settings.initialCapital = importedCapital;
+    capitalApplied = true;
     const cf = document.getElementById('f-initial-capital');
     if (cf) cf.value = importedCapital;
   }
 
-  await Storage.save(STATE);
+  const saved = await Storage.save(STATE);
+  if (saved === false) {
+    toast('Import eseguito in memoria ma NON salvato: scarica il backup e ricarica la pagina. Il file caricato è stato mantenuto.', true);
+    return;
+  }
   csvRows = []; csvHeaders = [];
   document.getElementById('csv-map-area').style.display = 'none';
   document.getElementById('csv-file').value = '';
   const parts = [`${imported} operazioni importate`];
   if (importedMovements) parts.push(`${importedMovements} movimenti (depositi/prelievi) importati`);
-  if (importedCapital !== null) parts.push(`capitale iniziale aggiornato a ${fmtMoney(importedCapital)}`);
+  if (capitalApplied) parts.push(`capitale iniziale aggiornato a ${fmtMoney(importedCapital)}`);
   if (mode === 'replace') parts.push('import precedenti sostituiti');
   toast(parts.join(' · '));
   showView('registro');
@@ -3286,7 +3347,7 @@ function renderStrumenti() {
       <td class="txt">${esc(i.currency)}</td>
       <td>${esc(i.pipSize)}</td>
       <td>${fmtMoney(i.pipValue)}</td>
-      <td>${fmtNum(i.contractSize, 0)}</td>
+      <td>${fmtNum(i.contractSize, (i.contractSize % 1) ? 4 : 0)}</td>
       <td>
         <div class="row-actions">
           <button class="icon-btn" title="Modifica" onclick="editInstrument('${i.id}')">
@@ -3307,6 +3368,8 @@ document.getElementById('filter-instr-category').addEventListener('change', rend
 /* ---------------- navigation ---------------- */
 
 function showView(name) {
+  const _badgeOpen = document.getElementById('badge-open');
+  if (_badgeOpen) _badgeOpen.textContent = String(openTrades().length);
   document.querySelectorAll('.view').forEach(v => v.classList.remove('active'));
   document.getElementById('view-' + name).classList.add('active');
   document.querySelectorAll('.nav-item').forEach(b => b.classList.toggle('active', b.dataset.view === name));
@@ -3480,6 +3543,8 @@ document.getElementById('trade-form').addEventListener('submit', async (e) => {
   e.preventDefault();
   const data = readTradeForm();
   if (!data.instrument) { toast('Seleziona uno strumento', true); return; }
+  if (data.status === 'CLOSED' && !data.closeDate) { toast('Inserisci la data di chiusura (o imposta il trade come aperto)', true); return; }
+  if (data.openDate && data.closeDate && new Date(data.closeDate).getTime() < new Date(data.openDate).getTime()) { toast('La chiusura non può precedere l\'apertura', true); return; }
   // auto-calc profit if the user filled prices/lots but never hit "Calcola profitto"
   // or typed a value by hand — otherwise a CLOSED trade with no profit is invisible
   // to every dashboard stat (win rate, P&L, equity, drawdown).
@@ -3664,6 +3729,7 @@ function instrumentModalHtml(existing) {
           <option ${i.category==='Future'?'selected':''}>Future</option>
           <option ${i.category==='CFD'?'selected':''}>CFD</option>
           <option ${i.category==='Azioni'?'selected':''}>Azioni</option>
+          ${(i.category && !['Forex','Metalli','Indici','Materie prime','Crypto','Future','CFD','Azioni'].includes(i.category)) ? `<option selected>${esc(i.category)}</option>` : ''}
         </select>
       </div>
       <div class="field"><label>Valuta</label><input type="text" id="modal-i-currency" value="${esc(i.currency)}"></div>
@@ -3683,6 +3749,7 @@ document.getElementById('btn-add-instrument').addEventListener('click', () => {
   document.getElementById('confirm-save-instr').onclick = async () => {
     const name = document.getElementById('modal-i-name').value.trim().toUpperCase();
     if (!name) { toast('Inserisci un nome', true); return; }
+    if (STATE.instruments.some(x => x.name === name)) { toast('Esiste già uno strumento con questo nome', true); return; }
     STATE.instruments.push({
       id: uid(), name,
       category: document.getElementById('modal-i-category').value,
@@ -3704,7 +3771,15 @@ window.editInstrument = function (id) {
   if (!i) return;
   openModal(instrumentModalHtml(i));
   document.getElementById('confirm-save-instr').onclick = async () => {
-    i.name = document.getElementById('modal-i-name').value.trim().toUpperCase() || i.name;
+    const newName = document.getElementById('modal-i-name').value.trim().toUpperCase() || i.name;
+    if (newName !== i.name && STATE.instruments.some(x => x.id !== i.id && x.name === newName)) {
+      toast('Esiste già uno strumento con questo nome', true);
+      return;
+    }
+    const oldName = i.name;
+    i.name = newName;
+    // i trade puntano allo strumento per nome: senza questo, dopo il rename profitto e R sparirebbero
+    if (oldName !== newName) STATE.trades.forEach(t => { if (t.instrument === oldName) t.instrument = newName; });
     i.category = document.getElementById('modal-i-category').value;
     i.currency = document.getElementById('modal-i-currency').value.trim().toUpperCase() || i.currency;
     i.pipSize = parseFloat(document.getElementById('modal-i-pipsize').value) || i.pipSize;
@@ -3955,11 +4030,26 @@ function renderAccountSwitcher() {
   sel.value = CURRENT_ACCOUNT_ID;
 }
 
+// Un CSV caricato in un conto non deve poter essere confermato in un altro,
+// e i filtri del registro non devono restare applicati al conto nuovo.
+function resetImportState() {
+  csvRows = []; csvHeaders = [];
+  const area = document.getElementById('csv-map-area');
+  if (area) area.style.display = 'none';
+  const f = document.getElementById('csv-file');
+  if (f) f.value = '';
+  ['filter-search', 'filter-instrument', 'filter-status', 'filter-outcome', 'filter-strategy'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.value = '';
+  });
+}
+
 async function switchAccount(id) {
   if (!id || id === CURRENT_ACCOUNT_ID || !Storage._wrapperCache) return;
   // salva il conto corrente prima di passare al successivo
   await Storage.save(STATE);
 
+  resetImportState();
   CURRENT_ACCOUNT_ID = id;
   const acc = Storage._wrapperCache.accounts[id];
   STATE = (acc && acc.state) || defaultState();
@@ -3986,6 +4076,7 @@ async function createAccount() {
   Storage._wrapperCache.accounts[id] = { name: finalName, state: defaultState() };
   ACCOUNTS.push({ id, name: finalName });
 
+  resetImportState();
   CURRENT_ACCOUNT_ID = id;
   STATE = defaultState();
   normalizeState();
@@ -4071,7 +4162,12 @@ if (accountDeleteLink) accountDeleteLink.addEventListener('click', (e) => { e.pr
    riga, le colonne dei membri di quella riga vengono ridistribuite in automatico
    perché si adattino sempre esattamente allo spazio disponibile. ---------------- */
 
-const DASH_LAYOUT_KEY = 'tj_dashboard_layout_v2';
+const DASH_LAYOUT_KEY_BASE = 'tj_dashboard_layout_v2';
+// per utente: lo stesso browser può essere usato da più account
+function dashLayoutKey() {
+  const u = window.firebaseUser;
+  return DASH_LAYOUT_KEY_BASE + (u && u.uid ? ':' + u.uid : '');
+}
 const DASH_COLS = 12;
 const DASH_MIN_SPAN = 3; // ~25% minimo, evita widget illeggibili
 const DASH_MIN_HEIGHT = 160;
@@ -4107,7 +4203,7 @@ function dashboardDefaultLayout() {
 
 function loadDashboardLayout() {
   try {
-    const raw = localStorage.getItem(DASH_LAYOUT_KEY);
+    const raw = localStorage.getItem(dashLayoutKey());
     if (!raw) return null;
     const parsed = JSON.parse(raw);
     return Array.isArray(parsed) ? parsed : null;
@@ -4124,7 +4220,7 @@ function saveDashboardLayout() {
       height: Math.round(el.getBoundingClientRect().height) || 260,
     }))
   ).filter(r => r.length);
-  try { localStorage.setItem(DASH_LAYOUT_KEY, JSON.stringify(rows)); } catch (e) { /* storage pieno/non disponibile: ignora */ }
+  try { localStorage.setItem(dashLayoutKey(), JSON.stringify(rows)); } catch (e) { /* storage pieno/non disponibile: ignora */ }
 }
 
 function setWidgetSpan(el, span) {
@@ -4215,7 +4311,7 @@ function toggleDashboardEditMode() {
 
 function resetDashboardLayout() {
   if (!window.confirm('Ripristinare la disposizione predefinita della dashboard?')) return;
-  try { localStorage.removeItem(DASH_LAYOUT_KEY); } catch (e) { /* ignore */ }
+  try { localStorage.removeItem(dashLayoutKey()); } catch (e) { /* ignore */ }
   renderDashboardRows(dashboardDefaultLayout());
   Object.keys(CHARTS).forEach(k => { try { CHARTS[k] && CHARTS[k].resize(); } catch (e) { /* ignore */ } });
   try { renderBubbleChart(); } catch (e) { /* ignore */ }

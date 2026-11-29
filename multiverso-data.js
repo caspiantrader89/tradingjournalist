@@ -31,7 +31,9 @@
     var events = [];
     (state.movements || []).forEach(function (m) {
       var amount = Number(m.amount) || 0;
-      events.push({ date: new Date(m.date), delta: m.type === 'DEPOSIT' ? amount : -amount });
+      // 'aaaa-mm-gg' è una data locale (come in app.js), non UTC
+      var md = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(m.date));
+      events.push({ date: md ? new Date(+md[1], +md[2] - 1, +md[3]) : new Date(m.date), delta: m.type === 'DEPOSIT' ? amount : -amount });
     });
     closed.forEach(function (t) {
       events.push({ date: new Date(t.closeDate), delta: Number(t.profit) || 0, trade: t });
@@ -101,7 +103,7 @@
     var warn = false;
     if (p.capital <= 0) { lines.push('Il capitale del conto non è positivo: inseriscilo a mano.'); warn = true; }
     if (p.rr === null) { lines.push('Servono almeno un guadagno e una perdita per calcolare il rapporto R:R: controlla il valore impostato.'); warn = true; }
-    if (p.riskPct === null) lines.push('Rischio per trade non stimabile (mancano gli stop loss): resta quello impostato a mano.');
+    if (p.riskPct === null) lines.push('Rischio per trade non stimabile (mancano gli stop loss): l\'unità torna a % e il valore resta quello del cursore.');
     else lines.push('Rischio per trade: mediana di ' + p.riskSample + ' trade con stop loss (' + num(p.riskPct, 2) + '%).');
     if (done.clamped.length) { lines.push('Fuori dai limiti del cursore, quindi ridotto: ' + done.clamped.join(', ') + '.'); warn = true; }
     if (p.n < MIN_TRADES) { lines.push('Pochi dati: sotto i ' + MIN_TRADES + ' trade le stime sono poco affidabili.'); warn = true; }

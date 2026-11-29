@@ -10,8 +10,11 @@ function translateRegisterError(err) {
     'auth/email-already-in-use': 'Esiste già un account con questa email.',
     'auth/weak-password': 'Password troppo debole (minimo 8 caratteri).',
     'auth/network-request-failed': 'Errore di rete. Controlla la connessione.',
+    'auth/too-many-requests': 'Troppi tentativi. Riprova più tardi.',
+    'auth/operation-not-allowed': 'La registrazione con email non è abilitata al momento.',
+    'auth/missing-password': 'Inserisci una password.',
   };
-  return map[err.code] || ('Errore: ' + err.message);
+  return map[err.code] || 'Si è verificato un errore. Riprova; se continua, scrivi a info@tradejournalist.pro.';
 }
 
 function setRegisterBusy(busy) {
@@ -108,7 +111,15 @@ document.getElementById('register-form').addEventListener('submit', async (e) =>
     document.getElementById('reg-form-block').style.display = 'none';
     document.getElementById('reg-success-block').style.display = 'block';
   } catch (err) {
-    errBox.textContent = translateRegisterError(err);
-    setRegisterBusy(false);
+    // Se l'account è già stato creato, un errore successivo (solo UI) non deve
+    // riaprire il form: un secondo invio darebbe "email già in uso".
+    if (auth.currentUser && auth.currentUser.email && auth.currentUser.email.toLowerCase() === email.toLowerCase()) {
+      console.error('Errore dopo la creazione account', err);
+      document.getElementById('reg-form-block').style.display = 'none';
+      document.getElementById('reg-success-block').style.display = 'block';
+    } else {
+      errBox.textContent = translateRegisterError(err);
+      setRegisterBusy(false);
+    }
   }
 });

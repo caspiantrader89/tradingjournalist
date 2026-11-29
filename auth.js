@@ -35,8 +35,13 @@ function translateAuthError(err) {
     'auth/too-many-requests': 'Troppi tentativi falliti. Riprova più tardi.',
     'auth/network-request-failed': 'Errore di rete. Controlla la connessione.',
     'auth/popup-closed-by-user': 'Accesso annullato.',
+    'auth/missing-email': 'Inserisci la tua email.',
+    'auth/missing-password': 'Inserisci la password.',
+    'auth/operation-not-allowed': 'Questo metodo di accesso non è abilitato.',
+    'auth/internal-error': 'Errore interno. Riprova tra qualche istante.',
+    'auth/requires-recent-login': 'Per questa operazione devi accedere di nuovo.',
   };
-  return map[err.code] || ('Errore: ' + err.message);
+  return map[err.code] || 'Si è verificato un errore. Riprova; se continua, scrivi a info@tradejournalist.pro.';
 }
 
 function setLoginBusy(busy) {
@@ -102,7 +107,10 @@ document.getElementById('login-form').addEventListener('submit', async (e) => {
     const persistence = rememberMe
       ? firebase.auth.Auth.Persistence.LOCAL
       : firebase.auth.Auth.Persistence.SESSION;
-    await auth.setPersistence(persistence);
+    // Se il browser rifiuta lo storage richiesto (es. Safari in privato), Firebase
+    // ripiega da solo su un'altra persistenza: il login non deve fallire per questo.
+    try { await auth.setPersistence(persistence); }
+    catch (perr) { console.warn('Persistenza non impostabile, uso quella di default', perr); }
     await auth.signInWithEmailAndPassword(email, pass);
   } catch (err) {
     errBox.textContent = translateAuthError(err);
@@ -155,6 +163,8 @@ document.getElementById('logout-btn').addEventListener('click', () => {
 
 const verifyRefreshBtn = document.getElementById('verify-refresh-btn');
 if (verifyRefreshBtn) verifyRefreshBtn.addEventListener('click', async () => {
+  if (verifyRefreshBtn.disabled) return; // evita il doppio click: initJournal non deve partire due volte
+  verifyRefreshBtn.disabled = true;
   const msg = document.getElementById('verify-msg');
   msg.style.color = '';
   msg.textContent = 'Controllo in corso...';
@@ -175,6 +185,8 @@ if (verifyRefreshBtn) verifyRefreshBtn.addEventListener('click', async () => {
   } catch (e) {
     msg.style.color = 'var(--red, #F14D68)';
     msg.textContent = 'Errore durante il controllo. Riprova.';
+  } finally {
+    verifyRefreshBtn.disabled = false;
   }
 });
 
@@ -212,12 +224,17 @@ function openPrivacyPanel() {
   msg.textContent = '';
   backdrop.classList.add('active');
   if (window.firebaseUser) {
+    const toggle = document.getElementById('marketing-pref-toggle');
+    toggle.disabled = true; // finché non conosciamo il valore reale, non lo si può cambiare
     db.collection('users').doc(window.firebaseUser.uid).get()
       .then(snap => {
         const data = snap.exists ? snap.data() : {};
-        document.getElementById('marketing-pref-toggle').checked = !!data.marketingConsent;
+        toggle.checked = !!data.marketingConsent;
+        toggle.disabled = false;
       })
-      .catch(() => {});
+      .catch(() => {
+        msg.textContent = 'Impossibile leggere la preferenza salvata. Riprova più tardi.';
+      });
   }
 }
 function closePrivacyPanel() {

@@ -77,9 +77,21 @@ button.manage:hover{opacity:.9;}
       <td>Fino a cancellazione manuale</td>
     </tr>
     <tr>
-      <td><code>tj_dashboard_layout_v2</code> (localStorage)</td>
+      <td><code>tj_dashboard_layout_v2:*</code> (localStorage)</td>
       <td><span class="tag tag-nec">Necessario</span></td>
       <td>Memorizza la disposizione dei widget nella dashboard scelta dall'utente</td>
+      <td>Fino a cancellazione manuale</td>
+    </tr>
+    <tr>
+      <td><code>tj_display_mode</code>, <code>tj_dashboard_range</code> (localStorage)</td>
+      <td><span class="tag tag-nec">Necessario</span></td>
+      <td>Memorizzano le preferenze di visualizzazione scelte dall'utente (valuta/percentuale e periodo della dashboard)</td>
+      <td>Fino a cancellazione manuale</td>
+    </tr>
+    <tr>
+      <td><code>mv_ck</code> (localStorage)</td>
+      <td><span class="tag tag-nec">Necessario</span></td>
+      <td>Memorizza la scelta sull'avviso cookie nella pagina Multiverso</td>
       <td>Fino a cancellazione manuale</td>
     </tr>
     <tr>
@@ -125,8 +137,8 @@ button.manage:hover{opacity:.9;}
 <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js"></script>
-<script src="firebase-config.js"></script>
-<script src="cookie-consent.js"></script>
+<script src="firebase-config.js?v=20261129c"></script>
+<script src="cookie-consent.js?v=20261129c"></script>
 <script>
   document.getElementById('reopen-cookie-prefs').addEventListener('click', () => {
     window.CookieConsent.openPreferences();

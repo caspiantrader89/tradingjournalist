@@ -14,6 +14,9 @@
       if (!raw) return null;
       const parsed = JSON.parse(raw);
       if (parsed.version !== CONSENT_VERSION) return null;
+      // il consenso scade dopo 12 mesi (come dichiarato nella Cookie Policy): si richiede di nuovo
+      const ts = Date.parse(parsed.updatedAt);
+      if (!isNaN(ts) && Date.now() - ts > 365 * 24 * 60 * 60 * 1000) return null;
       return parsed;
     } catch (e) { return null; }
   }
@@ -41,7 +44,9 @@
         analytics: payload.analytics,
         marketing: payload.marketing,
         version: payload.version,
-        updatedAt: firebase.firestore.FieldValue.serverTimestamp(),
+        // data del consenso reale (non quella dell'ultimo accesso): è la prova ex art. 7 GDPR.
+        // Così anche la ri-sincronizzazione al login è idempotente.
+        updatedAt: firebase.firestore.Timestamp.fromDate(new Date(payload.updatedAt)),
         history: firebase.firestore.FieldValue.arrayUnion({
           analytics: payload.analytics,
           marketing: payload.marketing,
