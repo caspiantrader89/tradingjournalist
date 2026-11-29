@@ -47,6 +47,21 @@ auth.onAuthStateChanged(async (user) => {
   const errBox = document.getElementById('login-error');
   if (errBox) errBox.textContent = '';
 
+  // Logout o cambio utente dopo aver caricato un diario: ricarichiamo la
+  // pagina, così in memoria e a schermo non resta nulla dell'utente precedente.
+  if (_lastUid && (!user || user.uid !== _lastUid)) {
+    _lastUid = null;
+    window.firebaseUser = null;
+    hideAllScreens();
+    if (window.Journal && window.Journal.storage.hasUnsaved() &&
+        window.confirm('La sessione è terminata e ci sono modifiche non salvate. Vuoi scaricare un backup prima di ricaricare?')) {
+      downloadUnsavedBackup();
+    }
+    if (window.Journal) window.Journal.storage.reset();
+    setTimeout(() => window.location.reload(), 300);
+    return;
+  }
+
   if (user) {
     window.firebaseUser = user;
     const label = document.getElementById('user-email-label');
@@ -68,6 +83,8 @@ auth.onAuthStateChanged(async (user) => {
   } else {
     window.firebaseUser = null;
     _lastUid = null;
+    const loadError = document.getElementById('tj-load-error');
+    if (loadError) loadError.remove();
     showLogin();
   }
 });
@@ -128,6 +145,9 @@ forgotPasswordLink.addEventListener('click', async (e) => {
 });
 
 document.getElementById('logout-btn').addEventListener('click', () => {
+  if (window.Journal && window.Journal.storage.hasUnsaved() &&
+      !window.confirm('Ci sono modifiche non ancora salvate: uscendo andranno perse. Uscire comunque?')) return;
+  if (window.Journal) window.Journal.storage.dirty = false;
   auth.signOut();
 });
 
@@ -140,6 +160,7 @@ if (verifyRefreshBtn) verifyRefreshBtn.addEventListener('click', async () => {
   msg.textContent = 'Controllo in corso...';
   try {
     await auth.currentUser.reload();
+    await auth.currentUser.getIdToken(true); // le regole Firestore leggono il token
     if (auth.currentUser.emailVerified) {
       _lastUid = null; // forza il ricaricamento del diario dopo la verifica
       showApp();
@@ -280,31 +301,72 @@ const deleteBtn = document.getElementById('delete-account-btn');
 if (deleteBtn) deleteBtn.addEventListener('click', async () => {
   const msg = document.getElementById('privacy-panel-msg');
   if (!window.firebaseUser) return;
+  const passInput = document.getElementById('delete-account-password');
+  const password = passInput ? passInput.value : '';
+  if (!password) {
+    msg.style.color = 'var(--amber, #E0A23C)';
+    msg.textContent = 'Per eliminare l\'account inserisci la tua password nel campo qui sopra.';
+    if (passInput) passInput.focus();
+    return;
+  }
   const first = window.confirm('Questa operazione eliminerà definitivamente il tuo account e tutti i tuoi dati. Vuoi continuare?');
   if (!first) return;
   const second = window.confirm('Confermi in modo definitivo? Non sarà possibile recuperare i dati dopo questa azione.');
   if (!second) return;
 
   msg.style.color = '';
-  msg.textContent = 'Eliminazione in corso...';
-  const uid = window.firebaseUser.uid;
+  msg.textContent = 'Verifica della password...';
+  const user = auth.currentUser;
+  const uid = user.uid;
+  const storage = window.Journal && window.Journal.storage;
+  let verified = false;
+  let journalDeleted = false;
+  let profileDeleted = false;
+  deleteBtn.disabled = true;
   try {
-    await Promise.all([
-      db.collection('journals').doc(uid).delete().catch(() => {}),
-      db.collection('users').doc(uid).delete().catch(() => {})
-      // Nota: il documento in "consents" viene mantenuto come da Informativa Privacy
-      // (prova del consenso ai fini di accountability, art. 5.2 GDPR).
-    ]);
-    await window.firebaseUser.delete();
+    // 1) PRIMA si conferma l'identità: se fallisce non viene cancellato nulla
+    const credential = firebase.auth.EmailAuthProvider.credential(user.email, password);
+    await user.reauthenticateWithCredential(credential);
+
+    msg.textContent = 'Eliminazione in corso...';
+    // 2) blocca altri salvataggi, che ricreerebbero il diario
+    if (storage) { await storage._queue; storage._ready = false; }
+    // 3) dati (le regole Firestore richiedono l'utente ancora autenticato).
+    //    Gli errori NON vengono ignorati: l'account resta e si può riprovare.
+    // Prima il profilo, poi il diario: se il primo passo viene rifiutato
+    // il diario resta intatto.
+    verified = true;
+    await db.collection('users').doc(uid).delete();
+    profileDeleted = true;
+    await db.collection('journals').doc(uid).delete();
+    journalDeleted = true;
+    // Nota: il documento in "consents" viene mantenuto come da Informativa Privacy
+    // (prova del consenso ai fini di accountability, art. 5.2 GDPR).
+    try { localStorage.removeItem('trading_journal_data:' + uid); } catch (e) { /* ignore */ }
+    if (storage) { storage.dirty = false; storage._pending = 0; }
+    // 4) infine l'account
+    await user.delete();
     closePrivacyPanel();
   } catch (err) {
-    if (err && err.code === 'auth/requires-recent-login') {
-      msg.style.color = 'var(--red, #F14D68)';
-      msg.textContent = 'Per motivi di sicurezza, effettua di nuovo il login e riprova subito dopo.';
+    console.error(err);
+    msg.style.color = 'var(--red, #F14D68)';
+    const code = err && err.code;
+    // finché il diario esiste, i salvataggi tornano attivi
+    if (storage && !journalDeleted) storage._ready = true;
+    if (!verified) {
+      msg.textContent = (code === 'auth/wrong-password' || code === 'auth/invalid-credential')
+        ? 'Password errata. Non è stato cancellato nulla.'
+        : 'Non riesco a verificare la tua identità. Non è stato cancellato nulla.';
+    } else if (!journalDeleted) {
+      msg.textContent = (profileDeleted ? 'Eliminazione non completata: il profilo è stato rimosso, il diario no. ' : 'Eliminazione non riuscita: il diario è intatto. ') +
+        'Riprova oppure scrivi a info@tradejournalist.pro.';
     } else {
-      console.error(err);
-      msg.style.color = 'var(--red, #F14D68)';
-      msg.textContent = 'Errore durante l\'eliminazione. Riprova o contattaci.';
+      // diario già cancellato: blocchiamo l'app invece di lasciarla in uno stato ingannevole
+      window.alert('I tuoi dati sono stati cancellati, ma l\'account non è stato rimosso. Scrivi a info@tradejournalist.pro per completare l\'eliminazione. Ora verrai disconnesso.');
+      auth.signOut();
     }
+  } finally {
+    deleteBtn.disabled = false;
+    if (passInput) passInput.value = '';
   }
 });

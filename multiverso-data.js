@@ -59,7 +59,7 @@
     var n = wins.length + losses.length;
     return {
       capital: equity,
-      currency: settings.currency || 'EUR',
+      currency: /^[A-Z]{3}$/.test(settings.currency) ? settings.currency : 'EUR',
       wins: wins.length, losses: losses.length, be: be, n: n,
       winrate: n ? wins.length / n * 100 : null,
       rr: wins.length && losses.length ? (sum(wins) / wins.length) / (sum(losses) / losses.length) : null,

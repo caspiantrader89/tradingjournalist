@@ -1,7 +1,7 @@
 /* =========================================================
    JOURNAL — Trading Journal
-   Persistence: Firebase Firestore (per-account, cloud sync),
-   con fallback locale (localStorage) se offline.
+   Persistence: Firebase Firestore (per-account, cloud sync).
+   Nessuna scrittura se il diario non è stato letto dal server.
    Richiede login (vedi auth.js / firebase-config.js).
    ========================================================= */
 
@@ -15,79 +15,152 @@ function newAccountId() { return 'acc_' + uid(); }
 let ACCOUNTS = [];
 let CURRENT_ACCOUNT_ID = null;
 
-/* Persistenza: Firestore (per-utente, richiede login) con fallback
-   locale (localStorage) usato solo se offline o non ancora loggati.
-   Il documento salvato ha la forma:
-   { currentAccountId, accounts: { [id]: { name, state } } } */
+/* Persistenza: SOLO Firestore (per-utente, richiede login).
+   Documento journals/{uid}:
+   { currentAccountId, accounts: { [id]: { name, state } }, rev }
+   Regole di sicurezza dei dati:
+   1) si scrive solo dopo una lettura riuscita DAL SERVER per lo stesso utente;
+   2) ogni scrittura è una transazione che controlla "rev": se un'altra scheda
+      o un altro dispositivo ha salvato nel frattempo, non sovrascriviamo;
+   3) al cambio utente si azzera tutto. */
+const DOC_LIMIT_BYTES = 1048576;   // limite Firestore per singolo documento
+const DOC_WARN_BYTES = 838860;     // avviso all'80% (stima sul JSON)
+
 const Storage = {
   _wrapperCache: null,
+  _uid: null,
+  _rev: 0,
+  _ready: false,
+  _queue: Promise.resolve(),
+  _pending: 0,
+  dirty: false,
+  conflict: false,
+  sizeWarned: false,
+  _attempts: new Set(),   // scritture tentate, per riconoscerle se si perde la risposta
 
-  _localKey() {
-    // chiave locale separata per utente, per non mischiare dati tra account
-    const uid = window.firebaseUser ? window.firebaseUser.uid : 'anon';
-    return STORAGE_KEY + ':' + uid;
+  reset() {
+    this._wrapperCache = null;
+    this._uid = null;
+    this._rev = 0;
+    this._ready = false;
+    this._pending = 0;
+    this._queue = Promise.resolve();
+    this.dirty = false;
+    this.conflict = false;
+    this.sizeWarned = false;
+    this._attempts = new Set();
+    ACCOUNTS = [];
+    CURRENT_ACCOUNT_ID = null;
+    hideSaveBanner();
   },
 
-  async _loadWrapper() {
-    let raw = null;
-    if (window.firebaseUser && typeof db !== 'undefined') {
-      try {
-        const snap = await db.collection('journals').doc(window.firebaseUser.uid).get();
-        if (snap.exists) raw = snap.data();
-      } catch (e) {
-        console.warn('Firestore load failed, uso copia locale', e);
-        toast('Cloud non raggiungibile, uso i dati salvati localmente', true);
+  _ref(userId) { return db.collection('journals').doc(userId); },
+
+  hasUnsaved() { return this.dirty || this._pending > 0; },
+
+  _saveWrapper(wrapper) {
+    const user = window.firebaseUser;
+    if (!this._ready || !user || user.uid !== this._uid || !wrapper) {
+      console.warn('Salvataggio ignorato: diario non caricato per questo utente');
+      if (user && wrapper) {
+        this.dirty = true;
+        showSaveBanner('Modifiche NON salvate. Scarica il backup, poi ricarica la pagina.', { retry: false });
       }
+      return Promise.resolve(false);
     }
-    if (!raw) {
-      try {
-        const local = localStorage.getItem(this._localKey());
-        raw = local ? JSON.parse(local) : null;
-      } catch (e) { raw = null; }
-    }
-    if (!raw) return null;
-
-    if (raw.accounts && raw.currentAccountId) return raw; // già multi-conto
-    if (raw.state) {
-      // formato precedente (mono-conto): lo incapsuliamo in un unico conto,
-      // così i dati esistenti non vengono persi passando al multi-conto.
-      const id = newAccountId();
-      return { currentAccountId: id, accounts: { [id]: { name: 'Conto principale', state: raw.state } } };
-    }
-    return null;
+    // fotografia dei dati al momento della richiesta
+    const json = JSON.stringify({ currentAccountId: wrapper.currentAccountId, accounts: wrapper.accounts });
+    const owner = this._uid;
+    this._pending++;
+    const job = this._queue.then(() => this._commit(owner, json));
+    this._queue = job.catch(() => {});
+    return job;
   },
 
-  async _saveWrapper(wrapper) {
-    try { localStorage.setItem(this._localKey(), JSON.stringify(wrapper)); } catch (e) { /* ignore */ }
-    if (window.firebaseUser && typeof db !== 'undefined') {
-      try {
-        await db.collection('journals').doc(window.firebaseUser.uid).set({
-          currentAccountId: wrapper.currentAccountId,
-          accounts: wrapper.accounts,
-          updatedAt: firebase.firestore.FieldValue.serverTimestamp()
-        });
-        return true;
-      } catch (e) {
-        console.error('Firestore save failed', e);
-        toast('Errore nel salvataggio cloud (dati comunque salvati in locale)', true);
-        return false;
+  async _commit(owner, json) {
+    if (!this._ready || this._uid !== owner) return false;
+    const size = new Blob([json]).size;
+    try {
+      if (this.conflict) throw Object.assign(new Error('conflict'), { tjConflict: true });
+      const ref = this._ref(owner);
+      const writeId = Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
+      this._attempts.add(writeId);
+      const nextRev = await db.runTransaction(async (tx) => {
+        const snap = await tx.get(ref);
+        const remoteRev = snap.exists ? (snap.data().rev || 0) : 0;
+        const ownWrite = snap.exists && this._attempts.has(snap.data().writeId);
+        if (!ownWrite && (remoteRev !== this._rev || (!snap.exists && this._rev > 0))) {
+          throw Object.assign(new Error('conflict'), { tjConflict: true });
+        }
+        const payload = JSON.parse(json);
+        payload.rev = remoteRev + 1;
+        payload.writeId = writeId;
+        payload.updatedAt = firebase.firestore.FieldValue.serverTimestamp();
+        tx.set(ref, payload);
+        return payload.rev;
+      });
+      if (this._uid !== owner) return false;
+      this._rev = nextRev;
+      this._pending--;
+      this.dirty = false;
+      hideSaveBanner();
+      if (size > DOC_WARN_BYTES && !this.sizeWarned) {
+        this.sizeWarned = true;
+        showSaveBanner(`Il diario è vicino al limite di spazio (circa ${Math.round(size / DOC_LIMIT_BYTES * 100)}%). Scarica un backup ed evita grandi importazioni.`, { retry: false, dismiss: true });
       }
+      return true;
+    } catch (e) {
+      console.error('Firestore save failed', e);
+      if (this._uid !== owner) return false;
+      this._pending--;
+      this.dirty = true;
+      if (e && e.tjConflict) {
+        this.conflict = true;
+        showSaveBanner('Modifiche NON salvate: il diario è stato aggiornato da un\'altra scheda o un altro dispositivo. Scarica il backup se ti serve, poi ricarica la pagina.', { retry: false });
+      } else if (size > DOC_WARN_BYTES) {
+        showSaveBanner('Modifiche NON salvate: il diario ha probabilmente superato il limite di spazio. Scarica subito il backup.', { retry: true });
+      } else {
+        showSaveBanner('Modifiche NON salvate sul cloud. Non chiudere la pagina: controlla la connessione e premi Riprova.', { retry: true });
+      }
+      return false;
     }
-    return true;
   },
 
-  // Carica il conto attualmente selezionato (o il primo disponibile) e
-  // popola ACCOUNTS/CURRENT_ACCOUNT_ID. Ritorna lo STATE di quel conto,
-  // esattamente come faceva la vecchia load() mono-conto.
+  // Legge il diario dal server. Se la lettura fallisce lancia un errore:
+  // chi chiama NON deve creare né salvare un diario vuoto.
   async load() {
-    const wrapper = await this._loadWrapper();
-    if (!wrapper || !wrapper.accounts || !Object.keys(wrapper.accounts).length) return null;
-    this._wrapperCache = wrapper;
+    this.reset();
+    const user = window.firebaseUser;
+    if (!user) throw new Error('Utente non autenticato');
+    const snap = await this._ref(user.uid).get({ source: 'server' });
+    if (!window.firebaseUser || window.firebaseUser.uid !== user.uid) throw new Error('Utente cambiato durante il caricamento');
+
+    let wrapper = null;
+    let rev = 0;
+    if (snap.exists) {
+      const raw = snap.data();
+      rev = raw.rev || 0;
+      if (raw.accounts && Object.keys(raw.accounts).length) {
+        wrapper = raw;
+      } else if (raw.state) {
+        // formato precedente (mono-conto): lo incapsuliamo in un unico conto
+        const id = newAccountId();
+        wrapper = { currentAccountId: id, accounts: { [id]: { name: 'Conto principale', state: raw.state } } };
+      } else {
+        throw new Error('Formato del diario non riconosciuto');
+      }
+    }
+    this._uid = user.uid;
+    this._rev = rev;
+    this._ready = true;
+    if (!wrapper) return null; // utente nuovo: il server conferma che non esiste
+
+    this._wrapperCache = { currentAccountId: wrapper.currentAccountId, accounts: wrapper.accounts };
     ACCOUNTS = Object.keys(wrapper.accounts).map(id => ({ id, name: wrapper.accounts[id].name || 'Conto' }));
     CURRENT_ACCOUNT_ID = (wrapper.currentAccountId && wrapper.accounts[wrapper.currentAccountId])
       ? wrapper.currentAccountId
       : ACCOUNTS[0].id;
-    return wrapper.accounts[CURRENT_ACCOUNT_ID].state || null;
+    return wrapper.accounts[CURRENT_ACCOUNT_ID].state || defaultState();
   },
 
   // Salva i dati passati come STATE del conto attualmente selezionato,
@@ -107,6 +180,185 @@ const Storage = {
     return this._saveWrapper(this._wrapperCache);
   }
 };
+
+/* ---------------- avvisi di salvataggio / caricamento ---------------- */
+
+// Il server conferma che il diario non esiste: se la vecchia versione aveva
+// lasciato una copia di QUESTO utente sul dispositivo (cloud mai riuscito),
+// proponiamo di recuperarla. La copia non viene mai cancellata qui.
+function offerLocalRecovery() {
+  let raw = null;
+  try { raw = JSON.parse(localStorage.getItem('trading_journal_data:' + window.firebaseUser.uid)); } catch (e) { return null; }
+  if (!raw) return null;
+  if (!raw.accounts && raw.state) raw = { currentAccountId: 'main', accounts: { main: { name: 'Conto principale', state: raw.state } } };
+  const ids = Object.keys(raw.accounts || {});
+  if (!ids.length) return null;
+  if (!window.confirm('Su Firebase non risulta alcun diario, ma su questo dispositivo c\'è una copia salvata in precedenza. OK per recuperarla e salvarla su Firebase, Annulla per iniziare un diario vuoto.')) return null;
+  const current = raw.accounts[raw.currentAccountId] ? raw.currentAccountId : ids[0];
+  Storage._wrapperCache = { currentAccountId: current, accounts: raw.accounts };
+  ACCOUNTS = ids.map(id => ({ id, name: raw.accounts[id].name || 'Conto' }));
+  CURRENT_ACCOUNT_ID = current;
+  return raw.accounts[current].state || defaultState();
+}
+
+function tjButton(label, onClick, primary) {
+  const b = document.createElement('button');
+  b.type = 'button';
+  b.className = 'btn ' + (primary ? 'btn-primary' : 'btn-ghost');
+  b.textContent = label;
+  b.addEventListener('click', onClick);
+  return b;
+}
+
+function downloadUnsavedBackup() {
+  const blob = new Blob([JSON.stringify({ exportedAt: new Date().toISOString(), journal: Storage._wrapperCache }, null, 2)], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = 'tradejournalist-backup.json';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function showSaveBanner(message, opts = {}) {
+  let box = document.getElementById('tj-save-banner');
+  if (!box) {
+    box = document.createElement('div');
+    box.id = 'tj-save-banner';
+    box.setAttribute('role', 'alert');
+    box.style.cssText = 'position:fixed; left:12px; right:12px; bottom:12px; max-width:720px; margin:0 auto; z-index:2200; background:#1F1719; border:1px solid #F14D68; border-radius:10px; padding:12px 14px; display:flex; flex-wrap:wrap; gap:8px; align-items:center; font-size:13px; color:#E9EDF3;';
+    document.body.appendChild(box);
+  }
+  box.textContent = '';
+  const text = document.createElement('div');
+  text.style.cssText = 'flex:1 1 260px;';
+  text.textContent = message;
+  box.appendChild(text);
+  if (opts.retry) box.appendChild(tjButton('Riprova', () => Storage.save(STATE), true));
+  box.appendChild(tjButton('Scarica backup', downloadUnsavedBackup));
+  if (opts.dismiss) box.appendChild(tjButton('Chiudi', hideSaveBanner));
+  else box.appendChild(tjButton('Ricarica', () => window.location.reload()));
+}
+
+function hideSaveBanner() {
+  const box = document.getElementById('tj-save-banner');
+  if (box) box.remove();
+}
+
+function showLoadError() {
+  hideLoadError();
+  const box = document.createElement('div');
+  box.id = 'tj-load-error';
+  box.setAttribute('role', 'alertdialog');
+  box.style.cssText = 'position:fixed; inset:0; z-index:2300; background:#0A0D12; display:flex; align-items:center; justify-content:center; padding:20px;';
+  const card = document.createElement('div');
+  card.style.cssText = 'max-width:420px; text-align:center; color:#E9EDF3; line-height:1.6;';
+  const p = document.createElement('p');
+  p.style.marginBottom = '16px';
+  p.textContent = 'Non riesco a caricare il diario da Firebase. Per proteggere i tuoi dati non è stato salvato nulla. Controlla la connessione e riprova.';
+  card.appendChild(p);
+  card.appendChild(tjButton('Riprova', () => window.location.reload(), true));
+  card.appendChild(tjButton('Esci', () => auth.signOut()));
+  box.appendChild(card);
+  document.body.appendChild(box);
+}
+
+function hideLoadError() {
+  const box = document.getElementById('tj-load-error');
+  if (box) box.remove();
+}
+
+window.addEventListener('beforeunload', (e) => {
+  if (Storage.hasUnsaved()) { e.preventDefault(); e.returnValue = ''; }
+});
+
+window.Journal = { storage: Storage };
+
+/* ---------------- protezione HTML / URL ---------------- */
+
+// Ogni testo proveniente dall'utente o da un file va passato da esc()
+// prima di finire in innerHTML.
+function esc(v) {
+  if (v === null || v === undefined) return '';
+  return String(v).replace(/[&<>"'`]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;', '`': '&#96;' }[c]));
+}
+
+// Solo link web: niente javascript:, data:, ecc.
+function safeUrl(v) {
+  let s = String(v || '').trim();
+  if (!s) return '';
+  if (/^www\./i.test(s) || /^[a-z0-9-]+(\.[a-z0-9-]+)+(\/|$)/i.test(s)) s = 'https://' + s;
+  try {
+    const u = new URL(s);
+    return (u.protocol === 'http:' || u.protocol === 'https:') ? u.href : '';
+  } catch (e) { return ''; }
+}
+
+// Gli id finiscono dentro attributi onclick: ammessi solo caratteri sicuri.
+function safeId(v) { return String(v === undefined || v === null ? '' : v).replace(/[^A-Za-z0-9_-]/g, ''); }
+
+/* ---------------- numeri e CSV ---------------- */
+
+// Accetta "1.234,56", "1,234.56", "-1 098.52", "12,5", "0".
+// Con un solo separatore, presente una volta, lo considera decimale.
+function parseNum(v) {
+  if (typeof v === 'number') return v;
+  let s = String(v === undefined || v === null ? '' : v).replace(/[\s\u00a0\u202f'€$£]/g, '').replace(/\u2212/g, '-');
+  if (!s) return NaN;
+  const lastComma = s.lastIndexOf(',');
+  const lastDot = s.lastIndexOf('.');
+  if (lastComma !== -1 && lastDot !== -1) {
+    s = lastComma > lastDot ? s.replace(/\./g, '').replace(',', '.') : s.replace(/,/g, '');
+  } else if (lastComma !== -1) {
+    s = s.indexOf(',') !== lastComma ? s.replace(/,/g, '') : s.replace(',', '.');
+  } else if (lastDot !== -1 && s.indexOf('.') !== lastDot) {
+    s = s.replace(/\./g, '');
+  }
+  return parseFloat(s);
+}
+
+function detectDelimiter(text) {
+  const counts = { ',': 0, ';': 0, '\t': 0 };
+  let quoted = false;
+  for (const ch of text) {
+    if (ch === '"') quoted = !quoted;
+    else if (!quoted && (ch === '\n' || ch === '\r')) break;
+    else if (!quoted && ch in counts) counts[ch]++;
+  }
+  if (counts[';'] > 0) return ';';
+  return counts['\t'] > counts[','] ? '\t' : ',';
+}
+
+// CSV con campi tra virgolette (separatori, "" e a capo all'interno)
+function splitCsv(text) {
+  const src = String(text).replace(/^\uFEFF/, '');
+  const delim = detectDelimiter(src);
+  const rows = [];
+  let row = [], field = '', quoted = false;
+  const endField = () => { row.push(field.trim()); field = ''; };
+  const endRow = () => { endField(); if (row.some(c => c !== '')) rows.push(row); row = []; };
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i];
+    if (quoted) {
+      if (ch === '"' && src[i + 1] === '"') { field += '"'; i++; }
+      else if (ch === '"') quoted = false;
+      else field += ch;
+    } else if (ch === '"' && field.trim() === '') { quoted = true; field = ''; }
+    else if (ch === delim) endField();
+    else if (ch === '\n') endRow();
+    else if (ch !== '\r') field += ch;
+  }
+  if (quoted) {
+    // file malformato: meglio rifiutarlo che importarne solo una parte
+    rows.length = 0;
+    rows.unclosedQuote = true;
+    return rows;
+  }
+  if (field !== '' || row.length) endRow();
+  return rows;
+}
 
 /* ---------------- default data ---------------- */
 
@@ -456,6 +708,7 @@ function toDatetimeLocal(d) {
 }
 
 function toast(msg, isErr = false) {
+  if (!isErr && Storage.dirty) return; // niente "salvato" se il cloud non ha salvato
   const t = document.getElementById('toast');
   document.getElementById('toast-msg').textContent = msg;
   t.classList.toggle('err', isErr);
@@ -1025,7 +1278,7 @@ function renderPerInstrumentTable() {
   }
   tbody.innerHTML = rows.map(r => `
     <tr>
-      <td class="txt" style="font-weight:600;">${r.name}</td>
+      <td class="txt" style="font-weight:600;">${esc(r.name)}</td>
       <td>${r.n}</td>
       <td>${r.winRate !== null ? fmtPct(r.winRate) : '—'}</td>
       <td class="p-neg">${r.stop}</td>
@@ -1046,7 +1299,7 @@ function renderPerStrategyTable() {
   }
   tbody.innerHTML = rows.map(r => `
     <tr>
-      <td class="txt" style="font-weight:600;">${r.name}</td>
+      <td class="txt" style="font-weight:600;">${esc(r.name)}</td>
       <td>${r.n}</td>
       <td>${r.winRate !== null ? fmtPct(r.winRate) : '—'}</td>
       <td class="${r.rendimento > 0 ? 'p-pos' : (r.rendimento < 0 ? 'p-neg' : 'p-zero')}">${fmtMoneyOrPercent(r.rendimento, { signed: true })}</td>
@@ -1177,7 +1430,7 @@ function renderBubbleChart() {
     const fontPair = Math.max(11, Math.min(15, b.r / 5.5));
     const fontAmt = Math.max(11, Math.min(18, b.r / 4.4));
     el.innerHTML = `
-      <div class="bubble-pair" style="font-size:${fontPair}px;">${b.t.instrument}</div>
+      <div class="bubble-pair" style="font-size:${fontPair}px;">${esc(b.t.instrument)}</div>
       <div class="bubble-amount" style="font-size:${fontAmt}px;">${fmtMoneyOrPercent(b.t.profit, { signed: true })}</div>
     `;
 
@@ -1322,16 +1575,16 @@ function makeBubbleDraggable(bubble, container) {
 /* ---------------- rendering: registro ---------------- */
 
 function populateInstrumentSelects() {
-  const opts = STATE.instruments.map(i => `<option value="${i.name}">${i.name}</option>`).join('');
+  const opts = STATE.instruments.map(i => `<option value="${esc(i.name)}">${esc(i.name)}</option>`).join('');
   document.getElementById('f-instrument').innerHTML = opts;
   document.getElementById('filter-instrument').innerHTML = `<option value="">Tutti gli strumenti</option>` + opts;
   document.getElementById('c-instrument').innerHTML = opts;
 }
 
 function populateStrategyDatalist() {
-  document.getElementById('strategy-list').innerHTML = STATE.strategies.map(s => `<option value="${s.name}">`).join('');
+  document.getElementById('strategy-list').innerHTML = STATE.strategies.map(s => `<option value="${esc(s.name)}">`).join('');
   document.getElementById('filter-strategy').innerHTML = `<option value="">Tutte le strategie</option>` +
-    STATE.strategies.map(s => `<option value="${s.name}">${s.name}</option>`).join('');
+    STATE.strategies.map(s => `<option value="${esc(s.name)}">${esc(s.name)}</option>`).join('');
 }
 
 function getFilteredTrades() {
@@ -1373,22 +1626,22 @@ function renderRegistro() {
     const plCls = t.profit > 0 ? 'p-pos' : (t.profit < 0 ? 'p-neg' : 'p-zero');
     return `
     <tr>
-      <td>${t.flag ? `<span class="flag-dot flag-${t.flag}" title="${t.flag}"></span>` : ''}</td>
+      <td>${t.flag ? `<span class="flag-dot flag-${esc(t.flag)}" title="${esc(t.flag)}"></span>` : ''}</td>
       <td>${fmtDate(t.openDate)}</td>
-      <td class="txt" style="font-weight:600;">${t.instrument}</td>
-      <td><span class="pill ${t.direction === 'BUY' ? 'pill-buy' : 'pill-sell'}">${t.direction}</span></td>
+      <td class="txt" style="font-weight:600;">${esc(t.instrument)}</td>
+      <td><span class="pill ${t.direction === 'BUY' ? 'pill-buy' : 'pill-sell'}">${esc(t.direction)}</span></td>
       <td>${fmtNum(t.lots, 2)}</td>
-      <td>${t.entryPrice ?? '—'}</td>
-      <td>${t.exitPrice ?? '—'}</td>
-      <td>${t.slPrice ?? '—'}</td>
-      <td>${t.tpPrice ?? '—'}</td>
+      <td>${esc(t.entryPrice ?? '—')}</td>
+      <td>${esc(t.exitPrice ?? '—')}</td>
+      <td>${esc(t.slPrice ?? '—')}</td>
+      <td>${esc(t.tpPrice ?? '—')}</td>
       <td>${r !== null ? fmtNum(r, 2) + 'R' : '—'}</td>
       <td class="${plCls}">${t.profit !== null && t.profit !== undefined ? fmtMoneyOrPercent(t.profit, { signed: true }) : '—'}</td>
       <td><span class="pill ${t.status === 'OPEN' ? 'pill-open' : 'pill-closed'}">${t.status === 'OPEN' ? 'Aperta' : 'Chiusa'}</span></td>
-      <td class="txt">${t.strategy || '—'}</td>
+      <td class="txt">${esc(t.strategy || '—')}</td>
       <td>
         <div class="row-actions">
-          ${t.link1 ? `<a class="icon-btn" href="${t.link1}" target="_blank" title="Apri link"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 3h7v7M21 3l-9 9M5 5h6M5 5v14h14v-6"/></svg></a>` : ''}
+          ${safeUrl(t.link1) ? `<a class="icon-btn" href="${esc(safeUrl(t.link1))}" target="_blank" rel="noopener noreferrer" title="Apri link"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 3h7v7M21 3l-9 9M5 5h6M5 5v14h14v-6"/></svg></a>` : ''}
           <button class="icon-btn" title="Modifica" onclick="editTrade('${t.id}')">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
           </button>
@@ -1425,7 +1678,7 @@ function renderConto() {
       <td>${fmtDate(m.date)}</td>
       <td><span class="pill ${m.type === 'DEPOSIT' ? 'pill-buy' : 'pill-sell'}">${m.type === 'DEPOSIT' ? 'Deposito' : 'Prelievo'}</span></td>
       <td class="${m.type === 'DEPOSIT' ? 'p-pos' : 'p-neg'}">${fmtMoney(m.amount)}</td>
-      <td class="txt">${m.note || '—'}</td>
+      <td class="txt">${esc(m.note || '—')}</td>
       <td>
         <div class="row-actions">
           <button class="icon-btn" title="Elimina" onclick="confirmDeleteMovement('${m.id}')">
@@ -1491,15 +1744,15 @@ function renderAperte() {
     const cls = unreal > 0 ? 'p-pos' : (unreal < 0 ? 'p-neg' : 'p-zero');
     return `
     <tr>
-      <td>${t.flag ? `<span class="flag-dot flag-${t.flag}" title="${t.flag}"></span>` : ''}</td>
+      <td>${t.flag ? `<span class="flag-dot flag-${esc(t.flag)}" title="${esc(t.flag)}"></span>` : ''}</td>
       <td>${fmtDate(t.openDate)}</td>
-      <td class="txt" style="font-weight:600;">${t.instrument}</td>
-      <td><span class="pill ${t.direction === 'BUY' ? 'pill-buy' : 'pill-sell'}">${t.direction}</span></td>
+      <td class="txt" style="font-weight:600;">${esc(t.instrument)}</td>
+      <td><span class="pill ${t.direction === 'BUY' ? 'pill-buy' : 'pill-sell'}">${esc(t.direction)}</span></td>
       <td>${fmtNum(t.lots, 2)}</td>
-      <td>${t.entryPrice ?? '—'}</td>
-      <td>${t.currentPrice ?? '—'}</td>
-      <td>${t.slPrice ?? '—'}</td>
-      <td>${t.tpPrice ?? '—'}</td>
+      <td>${esc(t.entryPrice ?? '—')}</td>
+      <td>${esc(t.currentPrice ?? '—')}</td>
+      <td>${esc(t.slPrice ?? '—')}</td>
+      <td>${esc(t.tpPrice ?? '—')}</td>
       <td>${daysOpen(t)}</td>
       <td class="${cls}">${unreal !== null ? fmtMoneyOrPercent(unreal, { signed: true }) : '—'}</td>
       <td>
@@ -1520,10 +1773,10 @@ window.quickCloseTrade = function (id) {
   const t = STATE.trades.find(x => x.id === id);
   if (!t) return;
   openModal(`
-    <h3>Chiudi posizione — ${t.instrument}</h3>
+    <h3>Chiudi posizione — ${esc(t.instrument)}</h3>
     <p>Inserisci il prezzo e la data di chiusura per calcolare il risultato finale.</p>
     <div style="display:flex; flex-direction:column; gap:12px;">
-      <div class="field"><label>Prezzo di chiusura</label><input type="number" step="any" id="modal-close-price" value="${t.currentPrice ?? ''}"></div>
+      <div class="field"><label>Prezzo di chiusura</label><input type="number" step="any" id="modal-close-price" value="${esc(t.currentPrice ?? '')}"></div>
       <div class="field"><label>Data di chiusura</label><input type="datetime-local" id="modal-close-date" value="${toDatetimeLocal(new Date())}"></div>
     </div>
     <div class="modal-actions" style="margin-top:18px;">
@@ -1559,7 +1812,7 @@ function renderStrategie() {
   list.innerHTML = STATE.strategies.map(s => `
     <div class="strategy-card">
       <div class="strategy-card-head">
-        <div class="strategy-name">${s.name}</div>
+        <div class="strategy-name">${esc(s.name)}</div>
         <div class="row-actions" style="opacity:1;">
           <button class="icon-btn" title="Modifica" onclick="editStrategy('${s.id}')">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
@@ -1569,17 +1822,17 @@ function renderStrategie() {
           </button>
         </div>
       </div>
-      ${s.description ? `<div class="strategy-desc">${s.description}</div>` : ''}
+      ${s.description ? `<div class="strategy-desc">${esc(s.description)}</div>` : ''}
       <div class="tag-row">
-        ${s.bias ? `<span class="tag">Bias: ${s.bias}</span>` : ''}
-        ${s.struttura ? `<span class="tag">Struttura: ${s.struttura}</span>` : ''}
-        ${(s.riskPctFrom || s.riskPctTo) ? `<span class="tag">Rischio: ${s.riskPctFrom ?? '?'}–${s.riskPctTo ?? '?'}%</span>` : ''}
-        ${(s.rrFrom || s.rrTo) ? `<span class="tag">R:R: ${s.rrFrom ?? '?'}–${s.rrTo ?? '?'}</span>` : ''}
-        ${(s.hoursFrom || s.hoursTo) ? `<span class="tag">Orario: ${s.hoursFrom ?? '?'}–${s.hoursTo ?? '?'}</span>` : ''}
+        ${s.bias ? `<span class="tag">Bias: ${esc(s.bias)}</span>` : ''}
+        ${s.struttura ? `<span class="tag">Struttura: ${esc(s.struttura)}</span>` : ''}
+        ${(s.riskPctFrom || s.riskPctTo) ? `<span class="tag">Rischio: ${esc(s.riskPctFrom ?? '?')}–${esc(s.riskPctTo ?? '?')}%</span>` : ''}
+        ${(s.rrFrom || s.rrTo) ? `<span class="tag">R:R: ${esc(s.rrFrom ?? '?')}–${esc(s.rrTo ?? '?')}</span>` : ''}
+        ${(s.hoursFrom || s.hoursTo) ? `<span class="tag">Orario: ${esc(s.hoursFrom ?? '?')}–${esc(s.hoursTo ?? '?')}</span>` : ''}
       </div>
       ${(s.checklist && s.checklist.length) ? `
         <div class="checklist-mini">
-          ${s.checklist.map((c, idx) => `<div class="checklist-mini-item"><span class="n">${idx + 1}.</span>${c}</div>`).join('')}
+          ${s.checklist.map((c, idx) => `<div class="checklist-mini-item"><span class="n">${idx + 1}.</span>${esc(c)}</div>`).join('')}
         </div>` : ''}
     </div>
   `).join('');
@@ -1591,31 +1844,31 @@ function strategyModalHtml(existing) {
   return `
     <h3 style="margin-bottom:14px;">${existing ? 'Modifica strategia' : 'Nuova strategia'}</h3>
     <div style="display:flex; flex-direction:column; gap:12px; max-height:65vh; overflow-y:auto; padding-right:4px;">
-      <div class="field"><label>Nome</label><input type="text" id="modal-s-name" value="${s.name}"></div>
-      <div class="field"><label>Descrizione</label><textarea id="modal-s-desc" rows="2">${s.description || ''}</textarea></div>
+      <div class="field"><label>Nome</label><input type="text" id="modal-s-name" value="${esc(s.name)}"></div>
+      <div class="field"><label>Descrizione</label><textarea id="modal-s-desc" rows="2">${esc(s.description || '')}</textarea></div>
       <div class="form-grid-2" style="gap:12px;">
-        <div class="field"><label>Bias</label><input type="text" id="modal-s-bias" value="${s.bias || ''}" placeholder="es. Trend following"></div>
-        <div class="field"><label>Struttura</label><input type="text" id="modal-s-struttura" value="${s.struttura || ''}" placeholder="es. Rottura + retest"></div>
+        <div class="field"><label>Bias</label><input type="text" id="modal-s-bias" value="${esc(s.bias || '')}" placeholder="es. Trend following"></div>
+        <div class="field"><label>Struttura</label><input type="text" id="modal-s-struttura" value="${esc(s.struttura || '')}" placeholder="es. Rottura + retest"></div>
       </div>
       <div class="form-grid-2" style="gap:12px;">
-        <div class="field"><label>% rischio da</label><input type="number" step="0.01" id="modal-s-riskfrom" value="${s.riskPctFrom ?? ''}"></div>
-        <div class="field"><label>% rischio a</label><input type="number" step="0.01" id="modal-s-riskto" value="${s.riskPctTo ?? ''}"></div>
+        <div class="field"><label>% rischio da</label><input type="number" step="0.01" id="modal-s-riskfrom" value="${esc(s.riskPctFrom ?? '')}"></div>
+        <div class="field"><label>% rischio a</label><input type="number" step="0.01" id="modal-s-riskto" value="${esc(s.riskPctTo ?? '')}"></div>
       </div>
       <div class="form-grid-2" style="gap:12px;">
-        <div class="field"><label>R:R minimo</label><input type="number" step="0.1" id="modal-s-rrfrom" value="${s.rrFrom ?? ''}"></div>
-        <div class="field"><label>R:R massimo</label><input type="number" step="0.1" id="modal-s-rrto" value="${s.rrTo ?? ''}"></div>
+        <div class="field"><label>R:R minimo</label><input type="number" step="0.1" id="modal-s-rrfrom" value="${esc(s.rrFrom ?? '')}"></div>
+        <div class="field"><label>R:R massimo</label><input type="number" step="0.1" id="modal-s-rrto" value="${esc(s.rrTo ?? '')}"></div>
       </div>
       <div class="form-grid-2" style="gap:12px;">
-        <div class="field"><label>Orario da</label><input type="time" id="modal-s-hoursfrom" value="${s.hoursFrom || ''}"></div>
-        <div class="field"><label>Orario a</label><input type="time" id="modal-s-hoursto" value="${s.hoursTo || ''}"></div>
+        <div class="field"><label>Orario da</label><input type="time" id="modal-s-hoursfrom" value="${esc(s.hoursFrom || '')}"></div>
+        <div class="field"><label>Orario a</label><input type="time" id="modal-s-hoursto" value="${esc(s.hoursTo || '')}"></div>
       </div>
       <div class="field">
         <label>Checklist operativa (fino a 7 voci)</label>
         <div style="display:flex; flex-direction:column; gap:6px;">
-          ${checklist.map((c, idx) => `<input type="text" class="modal-s-check" data-idx="${idx}" value="${c}" placeholder="Punto checklist ${idx + 1}">`).join('')}
+          ${checklist.map((c, idx) => `<input type="text" class="modal-s-check" data-idx="${idx}" value="${esc(c)}" placeholder="Punto checklist ${idx + 1}">`).join('')}
         </div>
       </div>
-      <div class="field"><label>Note preimpostate</label><textarea id="modal-s-notes" rows="2">${s.presetNotes || ''}</textarea></div>
+      <div class="field"><label>Note preimpostate</label><textarea id="modal-s-notes" rows="2">${esc(s.presetNotes || '')}</textarea></div>
     </div>
     <div class="modal-actions" style="margin-top:18px;">
       <button class="btn btn-ghost" onclick="closeModal()">Annulla</button>
@@ -1829,11 +2082,8 @@ function parseFlexibleDate(raw) {
 }
 
 function parseCsv(text) {
-  const delim = text.split('\n')[0].includes(';') ? ';' : ',';
-  const lines = text.split(/\r?\n/).filter(l => l.trim().length);
-  const headers = lines[0].split(delim).map(h => h.trim());
-  const rows = lines.slice(1).map(l => l.split(delim).map(c => c.trim()));
-  return { headers, rows };
+  const all = splitCsv(text);
+  return { headers: all[0] || [], rows: all.slice(1) };
 }
 
 function guessMapping(header) {
@@ -1882,7 +2132,7 @@ const MT_POSITIONS_HEADER_LABELS = [
   'Saldo conto (dal file)', 'Nota',
 ];
 
-const num = (v) => parseFloat(String(v === undefined || v === null ? '' : v).replace(',', '.'));
+const num = (v) => parseNum(v);
 
 // Trova l'inizio/fine della sezione "Affari" del report MetaTrader/FTMO, che
 // elenca OGNI movimento del conto (trade "buy"/"sell", depositi/prelievi
@@ -2019,9 +2269,9 @@ function extractBitgetFuturesPositions(sheetRows) {
       date: String(r[1] || '').trim(),
       futures: String(r[3] || '').trim(),
       type: String(r[5] || '').trim().toLowerCase(),
-      amount: parseFloat(String(r[6] === undefined || r[6] === null ? '' : r[6]).replace(',', '.')) || 0,
-      fee: parseFloat(String(r[7] === undefined || r[7] === null ? '' : r[7]).replace(',', '.')) || 0,
-      walletBalance: parseFloat(String(r[8] === undefined || r[8] === null ? '' : r[8]).replace(',', '.')),
+      amount: parseNum(r[6]) || 0,
+      fee: parseNum(r[7]) || 0,
+      walletBalance: parseNum(r[8]),
     }))
     .filter(r => r.date && r.type);
   if (!raw.length) return null;
@@ -2135,7 +2385,7 @@ function extractBybitAssetChanges(sheetRows) {
   const matches = BYBIT_EXPECTED_HEADERS.every((h, idx) => header[idx] === h);
   if (!matches) return null;
 
-  const num = (v) => parseFloat(String(v === undefined || v === null ? '' : v).replace(',', '.')) || 0;
+  const num = (v) => parseNum(v) || 0;
 
   const raw = sheetRows.slice(headerIdx + 1)
     .filter(r => r.length && String(r[0] || '').trim())
@@ -2292,7 +2542,7 @@ function extractMexcFuturesFills(sheetRows) {
   // dell'account MEXC dell'utente, quindi controlliamo solo il prefisso.
   if (!matches || !header[1] || !header[1].startsWith('time(')) return null;
 
-  const num = (v) => parseFloat(String(v === undefined || v === null ? '' : v).replace(',', '.')) || 0;
+  const num = (v) => parseNum(v) || 0;
 
   const raw = sheetRows.slice(1)
     .filter(r => r.length && String(r[1] || '').trim())
@@ -2409,7 +2659,7 @@ function extractBingxFuturesFills(sheetRows) {
   // BingX dell'utente, quindi controlliamo solo il prefisso.
   if (!matches || !header[2] || !header[2].startsWith('time(')) return null;
 
-  const num = (v) => parseFloat(String(v === undefined || v === null ? '' : v).replace(',', '.')) || 0;
+  const num = (v) => parseNum(v) || 0;
 
   const raw = sheetRows.slice(1)
     .filter(r => r.length && String(r[2] || '').trim())
@@ -2524,9 +2774,7 @@ function extractBingxFuturesFills(sheetRows) {
 // che cercano da soli la riga di intestazione corretta, es. per i file Bybit
 // che hanno una riga extra prima delle vere colonne).
 function csvTextToRows(text) {
-  const delim = text.split('\n')[0].includes(';') ? ';' : ',';
-  const lines = text.split(/\r?\n/).filter(l => l.trim().length);
-  return lines.map(l => l.split(delim).map(c => c.trim()));
+  return splitCsv(text);
 }
 
 function handleXlsxFile(file) {
@@ -2623,6 +2871,10 @@ function handleCsvFile(file) {
   reader.onload = (e) => {
     const text = e.target.result;
     const sheetRows = csvTextToRows(text);
+    if (sheetRows.unclosedQuote) {
+      toast('File CSV non valido: ci sono virgolette non chiuse. Non è stato importato nulla.', true);
+      return;
+    }
 
     const bybitRows = extractBybitAssetChanges(sheetRows);
     if (bybitRows) {
@@ -2765,7 +3017,7 @@ function renderCsvMap(forcedMapping) {
     const guessed = forcedMapping ? (forcedMapping[idx] || '') : guessMapping(h);
     return `
     <div class="csv-map-row">
-      <label>${h}</label>
+      <label>${esc(h)}</label>
       <select class="csv-map-select" data-col="${idx}">
         ${CSV_TARGET_FIELDS.map(f => `<option value="${f.key}" ${guessed === f.key ? 'selected' : ''}>${f.label}</option>`).join('')}
       </select>
@@ -2773,8 +3025,8 @@ function renderCsvMap(forcedMapping) {
   `;
   }).join('');
   document.getElementById('csv-preview-info').textContent = `${csvRows.length} righe trovate. Verifica la mappatura prima di importare.`;
-  document.getElementById('csv-preview-head').innerHTML = csvHeaders.map(h => `<th class="txt">${h}</th>`).join('');
-  document.getElementById('csv-preview-body').innerHTML = csvRows.slice(0, 5).map(r => `<tr>${r.map(c => `<td class="txt">${c}</td>`).join('')}</tr>`).join('');
+  document.getElementById('csv-preview-head').innerHTML = csvHeaders.map(h => `<th class="txt">${esc(h)}</th>`).join('');
+  document.getElementById('csv-preview-body').innerHTML = csvRows.slice(0, 5).map(r => `<tr>${r.map(c => `<td class="txt">${esc(c)}</td>`).join('')}</tr>`).join('');
 }
 
 document.getElementById('btn-cancel-import').addEventListener('click', () => {
@@ -2824,7 +3076,7 @@ async function runCsvImport(mode) {
     for (const row of csvRows) {
       const raw = row[capitalColIdx];
       if (!raw) continue;
-      const parsed = parseFloat(String(raw).replace(',', '.'));
+      const parsed = parseNum(raw);
       if (!isNaN(parsed)) { importedCapital = parsed; break; }
     }
   }
@@ -2849,7 +3101,7 @@ async function runCsvImport(mode) {
   csvRows.forEach(row => {
     if (isBalanceRow(row)) {
       const rawAmount = profitColIdx !== -1 ? row[profitColIdx] : '';
-      const amount = parseFloat(String(rawAmount).replace(',', '.'));
+      const amount = parseNum(rawAmount);
       if (isNaN(amount) || amount === 0) return; // niente importo utilizzabile, riga saltata
       const rawDate = (closeDateColIdx !== -1 && row[closeDateColIdx]) ? row[closeDateColIdx] : (openDateColIdx !== -1 ? row[openDateColIdx] : '');
       const d = parseFlexibleDate(rawDate);
@@ -2870,7 +3122,9 @@ async function runCsvImport(mode) {
       const val = row[idx];
       if (!val) return;
       if (['lots', 'entryPrice', 'exitPrice', 'slPrice', 'tpPrice', 'profit'].includes(key)) {
-        t[key] = parseFloat(val.replace(',', '.')) || null;
+        const n = parseNum(val);
+        // zero = "assente" per prezzi, SL, TP e lotti; è valido solo per il profitto
+        t[key] = Number.isFinite(n) && (n !== 0 || key === 'profit') ? n : null;
       } else if (key === 'openDate' || key === 'closeDate') {
         const d = parseFlexibleDate(val);
         t[key] = d ? d.toISOString() : null;
@@ -2929,7 +3183,7 @@ function renderStrumenti() {
   const cats = Array.from(new Set(STATE.instruments.map(i => i.category))).sort();
   const catSelect = document.getElementById('filter-instr-category');
   const prevCat = catSelect.value;
-  catSelect.innerHTML = `<option value="">Tutte le categorie</option>` + cats.map(c => `<option value="${c}" ${c===prevCat?'selected':''}>${c}</option>`).join('');
+  catSelect.innerHTML = `<option value="">Tutte le categorie</option>` + cats.map(c => `<option value="${esc(c)}" ${c===prevCat?'selected':''}>${esc(c)}</option>`).join('');
 
   const search = document.getElementById('filter-instr-search').value.trim().toLowerCase();
   const cat = catSelect.value;
@@ -2947,10 +3201,10 @@ function renderStrumenti() {
   }
   tbody.innerHTML = rows.map(i => `
     <tr>
-      <td class="txt" style="font-weight:600;">${i.name}</td>
-      <td class="txt"><span class="tag">${i.category}</span></td>
-      <td class="txt">${i.currency}</td>
-      <td>${i.pipSize}</td>
+      <td class="txt" style="font-weight:600;">${esc(i.name)}</td>
+      <td class="txt"><span class="tag">${esc(i.category)}</span></td>
+      <td class="txt">${esc(i.currency)}</td>
+      <td>${esc(i.pipSize)}</td>
       <td>${fmtMoney(i.pipValue)}</td>
       <td>${fmtNum(i.contractSize, 0)}</td>
       <td>
@@ -3073,7 +3327,7 @@ function updateChecklistBox() {
   box.innerHTML = strat.checklist.map((c, idx) => `
     <label class="checklist-item">
       <input type="checkbox" class="f-checklist-cb" data-idx="${idx}" ${currentChecklistState[idx] ? 'checked' : ''}>
-      ${c}
+      ${esc(c)}
     </label>
   `).join('');
   box.querySelectorAll('.f-checklist-cb').forEach(cb => {
@@ -3271,7 +3525,7 @@ document.getElementById('btn-add-movement').addEventListener('click', () => {
       </div>
       <div class="field">
         <label>Data</label>
-        <input type="date" id="modal-mov-date" value="${new Date().toISOString().slice(0,10)}">
+        <input type="date" id="modal-mov-date" value="${toDatetimeLocal(new Date()).slice(0,10)}">
       </div>
       <div class="field">
         <label>Note</label>
@@ -3313,7 +3567,7 @@ function instrumentModalHtml(existing) {
     <h3>${existing ? 'Modifica strumento' : 'Nuovo strumento'}</h3>
     <p>Definisci i parametri per il calcolo automatico del profitto.</p>
     <div style="display:flex; flex-direction:column; gap:12px;">
-      <div class="field"><label>Nome (es. EURUSD)</label><input type="text" id="modal-i-name" value="${i.name}"></div>
+      <div class="field"><label>Nome (es. EURUSD)</label><input type="text" id="modal-i-name" value="${esc(i.name)}"></div>
       <div class="field"><label>Categoria</label>
         <select id="modal-i-category">
           <option ${i.category==='Forex'?'selected':''}>Forex</option>
@@ -3326,10 +3580,10 @@ function instrumentModalHtml(existing) {
           <option ${i.category==='Azioni'?'selected':''}>Azioni</option>
         </select>
       </div>
-      <div class="field"><label>Valuta</label><input type="text" id="modal-i-currency" value="${i.currency}"></div>
-      <div class="field"><label>Dimensione 1 pip/tick (in prezzo)</label><input type="number" step="any" id="modal-i-pipsize" value="${i.pipSize}"></div>
-      <div class="field"><label>Valore per 1 lotto per pip/tick</label><input type="number" step="any" id="modal-i-pipvalue" value="${i.pipValue}"></div>
-      <div class="field"><label>Dimensione contratto (1 lotto = )</label><input type="number" step="any" id="modal-i-contract" value="${i.contractSize}"></div>
+      <div class="field"><label>Valuta</label><input type="text" id="modal-i-currency" value="${esc(i.currency)}"></div>
+      <div class="field"><label>Dimensione 1 pip/tick (in prezzo)</label><input type="number" step="any" id="modal-i-pipsize" value="${esc(i.pipSize)}"></div>
+      <div class="field"><label>Valore per 1 lotto per pip/tick</label><input type="number" step="any" id="modal-i-pipvalue" value="${esc(i.pipValue)}"></div>
+      <div class="field"><label>Dimensione contratto (1 lotto = )</label><input type="number" step="any" id="modal-i-contract" value="${esc(i.contractSize)}"></div>
     </div>
     <div class="modal-actions" style="margin-top:18px;">
       <button class="btn btn-ghost" onclick="closeModal()">Annulla</button>
@@ -3406,7 +3660,7 @@ function printHeaderHtml(title, subtitle) {
 }
 
 function printFooterHtml() {
-  return `<div class="pr-foot">JOURNAL — Trading Journal · Report generato automaticamente · Dati salvati localmente</div>`;
+  return `<div class="pr-foot">JOURNAL — Trading Journal · Report generato automaticamente · Dati del diario TradeJournalist</div>`;
 }
 
 function doPrint(html) {
@@ -3453,7 +3707,7 @@ function exportDashboardPdf() {
       <tbody>
         ${instrRows.length ? instrRows.map(r => `
           <tr>
-            <td class="txt">${r.name}</td><td>${r.n}</td><td>${r.winRate !== null ? fmtPct(r.winRate) : '—'}</td>
+            <td class="txt">${esc(r.name)}</td><td>${r.n}</td><td>${r.winRate !== null ? fmtPct(r.winRate) : '—'}</td>
             <td>${r.stop}</td><td>${r.profit}</td><td>${r.be}</td>
             <td class="${r.rendimento > 0 ? 'pr-pos' : (r.rendimento < 0 ? 'pr-neg' : '')}">${fmtMoneyOrPercent(r.rendimento, { signed: true })}</td>
             <td>${r.rr !== null ? fmtNum(r.rr, 2) + 'R' : '—'}</td>
@@ -3467,7 +3721,7 @@ function exportDashboardPdf() {
       <tbody>
         ${stratRows.map(r => `
           <tr>
-            <td class="txt">${r.name}</td><td>${r.n}</td><td>${r.winRate !== null ? fmtPct(r.winRate) : '—'}</td>
+            <td class="txt">${esc(r.name)}</td><td>${r.n}</td><td>${r.winRate !== null ? fmtPct(r.winRate) : '—'}</td>
             <td class="${r.rendimento > 0 ? 'pr-pos' : (r.rendimento < 0 ? 'pr-neg' : '')}">${fmtMoneyOrPercent(r.rendimento, { signed: true })}</td>
             <td>${r.rr !== null ? fmtNum(r.rr, 2) + 'R' : '—'}</td>
           </tr>`).join('')}
@@ -3493,17 +3747,17 @@ function exportRegistroPdf() {
           return `
           <tr>
             <td>${fmtDate(t.openDate)}</td>
-            <td class="txt">${t.instrument}</td>
-            <td class="txt">${t.direction}</td>
+            <td class="txt">${esc(t.instrument)}</td>
+            <td class="txt">${esc(t.direction)}</td>
             <td>${fmtNum(t.lots, 2)}</td>
-            <td>${t.entryPrice ?? '—'}</td>
-            <td>${t.exitPrice ?? '—'}</td>
-            <td>${t.slPrice ?? '—'}</td>
-            <td>${t.tpPrice ?? '—'}</td>
+            <td>${esc(t.entryPrice ?? '—')}</td>
+            <td>${esc(t.exitPrice ?? '—')}</td>
+            <td>${esc(t.slPrice ?? '—')}</td>
+            <td>${esc(t.tpPrice ?? '—')}</td>
             <td>${r !== null ? fmtNum(r, 2) + 'R' : '—'}</td>
             <td class="${plCls}">${t.profit !== null && t.profit !== undefined ? fmtMoneyOrPercent(t.profit, { signed: true }) : '—'}</td>
             <td class="txt">${t.status === 'OPEN' ? 'Aperta' : 'Chiusa'}</td>
-            <td class="txt">${t.strategy || '—'}</td>
+            <td class="txt">${esc(t.strategy || '—')}</td>
           </tr>`;
         }).join('') : `<tr><td colspan="12" class="txt" style="text-align:center; color:#999;">Nessuna operazione</td></tr>`}
       </tbody>
@@ -3529,13 +3783,13 @@ function exportApertePdf() {
           return `
           <tr>
             <td>${fmtDate(t.openDate)}</td>
-            <td class="txt">${t.instrument}</td>
-            <td class="txt">${t.direction}</td>
+            <td class="txt">${esc(t.instrument)}</td>
+            <td class="txt">${esc(t.direction)}</td>
             <td>${fmtNum(t.lots, 2)}</td>
-            <td>${t.entryPrice ?? '—'}</td>
-            <td>${t.currentPrice ?? '—'}</td>
-            <td>${t.slPrice ?? '—'}</td>
-            <td>${t.tpPrice ?? '—'}</td>
+            <td>${esc(t.entryPrice ?? '—')}</td>
+            <td>${esc(t.currentPrice ?? '—')}</td>
+            <td>${esc(t.slPrice ?? '—')}</td>
+            <td>${esc(t.tpPrice ?? '—')}</td>
             <td>${daysOpen(t)}</td>
             <td class="${cls}">${unreal !== null ? fmtMoneyOrPercent(unreal, { signed: true }) : '—'}</td>
           </tr>`;
@@ -3589,6 +3843,9 @@ document.getElementById('btn-export-aperte-pdf').addEventListener('click', expor
 // ogni volta che si cambia conto o se ne crea uno nuovo.
 function normalizeState() {
   STATE.settings = { ...defaultState().settings, ...STATE.settings };
+  ['instruments', 'trades', 'movements', 'strategies'].forEach(key => {
+    (STATE[key] || []).forEach(item => { if (item && item.id !== undefined) item.id = safeId(item.id); });
+  });
   if (!STATE.instruments || !STATE.instruments.length) STATE.instruments = defaultInstruments();
   if (!STATE.strategies) STATE.strategies = [];
   if (!STATE.trades) STATE.trades = [];
@@ -3608,7 +3865,7 @@ function normalizeState() {
 function renderAccountSwitcher() {
   const sel = document.getElementById('account-switcher');
   if (!sel) return;
-  sel.innerHTML = ACCOUNTS.map(a => `<option value="${a.id}">${a.name.replace(/</g, '&lt;')}</option>`).join('');
+  sel.innerHTML = ACCOUNTS.map(a => `<option value="${esc(a.id)}">${esc(a.name)}</option>`).join('');
   sel.value = CURRENT_ACCOUNT_ID;
 }
 
@@ -4099,15 +4356,25 @@ initDashboardCustomization();
 /* ---------------- init ---------------- */
 
 async function init() {
-  const loaded = await Storage.load();
-  STATE = loaded || defaultState();
+  hideLoadError();
+  let loaded;
+  try {
+    loaded = await Storage.load();
+  } catch (e) {
+    console.error('Caricamento del diario fallito', e);
+    if (window.firebaseUser) showLoadError();
+    return;
+  }
+  let recovered = null;
+  if (!loaded) recovered = offerLocalRecovery();
+  STATE = loaded || recovered || defaultState();
   if (!ACCOUNTS.length) {
     // nessun conto trovato (nuovo utente): ne creiamo uno di default
     CURRENT_ACCOUNT_ID = newAccountId();
     ACCOUNTS = [{ id: CURRENT_ACCOUNT_ID, name: 'Conto principale' }];
     Storage._wrapperCache = { currentAccountId: CURRENT_ACCOUNT_ID, accounts: { [CURRENT_ACCOUNT_ID]: { name: 'Conto principale', state: STATE } } };
   }
-  const missing = normalizeState();
+  normalizeState();
 
   populateInstrumentSelects();
   populateStrategyDatalist();
@@ -4117,7 +4384,9 @@ async function init() {
   document.getElementById('badge-open').textContent = String(openTrades().length);
   renderAccountSwitcher();
 
-  if (!loaded || missing) {
+  // Si scrive all'avvio solo per un diario nuovo: le integrazioni di
+  // normalizeState() verranno salvate con la prima modifica vera.
+  if (!loaded) {
     await Storage.save(STATE);
   }
 }

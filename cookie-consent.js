@@ -60,10 +60,20 @@
     const script = document.createElement('script');
     script.src = 'https://www.gstatic.com/firebasejs/10.12.2/firebase-analytics-compat.js';
     script.onload = () => {
-      try { firebase.analytics(); } catch (e) { console.warn('Impossibile inizializzare Analytics', e); }
+      // se nel frattempo il consenso è stato revocato, resta disattivato
+      const current = readConsent();
+      try { firebase.analytics().setAnalyticsCollectionEnabled(!!(current && current.analytics)); } catch (e) { console.warn('Impossibile inizializzare Analytics', e); }
     };
     script.onerror = () => { _analyticsLoaded = false; };
     document.head.appendChild(script);
+  }
+
+  function setAnalyticsEnabled(enabled) {
+    try {
+      if (typeof firebase !== 'undefined' && typeof firebase.analytics === 'function') {
+        firebase.analytics().setAnalyticsCollectionEnabled(enabled);
+      }
+    } catch (e) { console.warn('Impossibile aggiornare Analytics', e); }
   }
 
   function applyConsent(payload) {
@@ -73,6 +83,7 @@
     if (payload.analytics) {
       loadAnalytics();
     }
+    setAnalyticsEnabled(!!payload.analytics); // vale anche per la revoca
     // Punto di estensione per il marketing: qui puoi caricare script di
     // marketing solo se l'utente ha dato il consenso alla relativa categoria, es:
     // if (payload.marketing && !window._pixelLoaded) { loadMarketingPixel(); }
