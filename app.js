@@ -408,7 +408,7 @@ function defaultInstruments() {
   const fx = (name, quote, pip=0.0001, val=10) => ({ id: uid(), name, category: 'Forex', currency: quote, pipSize: pip, pipValue: val, contractSize: 100000 });
   const jpy = (name, quote='USD') => fx(name, quote, 0.01, 9);
   const metal = (name, pip, contract, cur='USD') => ({ id: uid(), name, category: 'Metalli', currency: cur, pipSize: pip, pipValue: +(contract*pip).toFixed(4), contractSize: contract });
-  const idx = (name, cur='USD') => ({ id: uid(), name, category: 'Indici', currency: cur, pipSize: 0.01, pipValue: 1, contractSize: 1 });
+  const idx = (name, cur='USD') => ({ id: uid(), name, category: 'Indici', currency: cur, pipSize: 1, pipValue: 1, contractSize: 1 });
   const commo = (name, pip, val, cur='USD') => ({ id: uid(), name, category: 'Materie prime', currency: cur, pipSize: pip, pipValue: val, contractSize: 1 });
   const crypto = (name) => ({ id: uid(), name, category: 'Crypto', currency: 'USD', pipSize: 1, pipValue: 1, contractSize: 1 });
   const fut = (name, pip, tickVal, cur='USD') => ({ id: uid(), name, category: 'Future', currency: cur, pipSize: pip, pipValue: tickVal, contractSize: 1 });
@@ -533,8 +533,45 @@ try { if (localStorage.getItem(DISPLAY_MODE_KEY) === 'percent') DISPLAY_MODE = '
 // true se il valore è presente (0 incluso: è un valore valido, non "assente")
 function hasV(v) { return v !== null && v !== undefined && v !== ''; }
 
+// Base di calcolo delle percentuali. Prima: capitale iniziale del conto.
+// Se manca (0, tipico dopo un import senza quel campo) si usa il primo deposito
+// registrato; se non c'è nemmeno quello la base è 0 e l'app lo SEGNALA (vedi
+// updatePctBaseNotice) invece di tornare in silenzio ai valori in valuta.
 function pctBase() {
-  return (STATE && STATE.settings && STATE.settings.initialCapital) || 0;
+  const ic = Number(STATE && STATE.settings && STATE.settings.initialCapital);
+  if (ic > 0) return ic;
+  const deposits = ((STATE && STATE.movements) || [])
+    .filter(m => m.type === 'DEPOSIT' && Number(m.amount) > 0)
+    .sort((a, b) => parseMovDate(a.date) - parseMovDate(b.date));
+  return deposits.length ? Number(deposits[0].amount) : 0;
+}
+
+// Avviso in cima alla dashboard quando la modalità % è attiva ma non esiste
+// alcuna base: i valori restano in valuta e l'utente deve sapere perché.
+function updatePctBaseNotice() {
+  const host = document.getElementById('view-dashboard');
+  let el = document.getElementById('pct-base-notice');
+  const needed = DISPLAY_MODE === 'percent' && !pctBase();
+  if (needed && host) {
+    if (!el) {
+      el = document.createElement('div');
+      el.id = 'pct-base-notice';
+      el.style.cssText = 'margin:0 0 14px;padding:10px 14px;border:1px solid var(--amber,#E0A23C);border-radius:8px;color:var(--amber,#E0A23C);font-size:13px;display:flex;gap:12px;align-items:center;flex-wrap:wrap;';
+      const msg = document.createElement('span');
+      msg.textContent = 'Modalità % attiva, ma manca il capitale iniziale: per questo i valori restano in valuta.';
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'btn btn-ghost';
+      btn.textContent = 'Imposta capitale iniziale';
+      btn.addEventListener('click', () => showView('conto'));
+      el.appendChild(msg);
+      el.appendChild(btn);
+      host.insertBefore(el, host.firstChild);
+    }
+    el.style.display = 'flex';
+  } else if (el) {
+    el.style.display = 'none';
+  }
 }
 
 // Per importi che sono già una VARIAZIONE (P&L di un trade/giorno/mese/
@@ -728,6 +765,10 @@ function setDisplayMode(mode) {
   try { localStorage.setItem(DISPLAY_MODE_KEY, DISPLAY_MODE); } catch (e) { /* ignore */ }
   updateDisplayModeToggleUI();
   refreshCurrentView();
+  updatePctBaseNotice();
+  if (DISPLAY_MODE === 'percent' && STATE && !pctBase()) {
+    toast('Per mostrare le percentuali serve il capitale iniziale: impostalo nella sezione Conto.', true);
+  }
 }
 
 document.querySelectorAll('.display-mode-btn[data-mode]').forEach(btn => {
@@ -1193,6 +1234,7 @@ function safeRender(name, fn) {
 
 function renderDashboard() {
   updateCurrencySymbols();
+  updatePctBaseNotice();
   updateDashboardRangeUI();
   const cap = currentCapital(); // capitale reale ad oggi: mai filtrato per periodo
   const filteredTrades = dashboardClosedTrades();
@@ -2047,21 +2089,44 @@ function computeCalculator() {
 
   const out = { lots: null, units: null, risk: null, slPips: null, tpProfit: null, rr: null };
 
-  if (instr && entry && sl && capital && riskPct) {
+  // Controlli di coerenza: SL e TP devono stare dal lato giusto dell'entrata.
+  let warn = '';
+  const dirSign0 = direction === 'BUY' ? 1 : -1;
+  const slBad = !!(entry && sl) && (sl - entry) * dirSign0 >= 0;
+  const tpBad = !!(entry && tp) && (tp - entry) * dirSign0 <= 0;
+  if (slBad) warn = direction === 'BUY'
+    ? 'Per un BUY lo stop loss deve essere sotto il prezzo di entrata.'
+    : 'Per un SELL lo stop loss deve essere sopra il prezzo di entrata.';
+  else if (tpBad) warn = direction === 'BUY'
+    ? 'Per un BUY il take profit deve essere sopra il prezzo di entrata.'
+    : 'Per un SELL il take profit deve essere sotto il prezzo di entrata.';
+
+  if (instr && entry && sl && capital && riskPct && !slBad) {
     const riskAmount = capital * (riskPct / 100);
     const slPips = Math.abs(entry - sl) / instr.pipSize;
-    const lots = slPips > 0 ? riskAmount / (slPips * instr.pipValue) : null;
+    // Lotti arrotondati PER DIFETTO al passo 0,01: arrotondare al più vicino
+    // poteva superare il rischio impostato.
+    const lots = slPips > 0 ? Math.floor((riskAmount / (slPips * instr.pipValue)) * 100 + 1e-9) / 100 : null;
     out.risk = riskAmount;
     out.slPips = slPips;
     out.lots = lots;
     out.units = lots !== null ? lots * instr.contractSize : null;
-    if (tp && lots !== null) {
-      const dirSign = direction === 'BUY' ? 1 : -1;
-      const tpPips = ((tp - entry) * dirSign) / instr.pipSize;
+    if (lots === 0) warn = 'Con questo capitale e rischio il minimo di 0,01 lotti supererebbe il rischio impostato.';
+    if (tp && lots !== null && !tpBad) {
+      const tpPips = ((tp - entry) * dirSign0) / instr.pipSize;
       out.tpProfit = tpPips * instr.pipValue * lots;
-      out.rr = riskAmount > 0 ? out.tpProfit / riskAmount : null;
+      out.rr = tpPips / slPips;
     }
   }
+  const rrRow = document.getElementById('c-out-rr').closest('.calc-result-row');
+  let warnEl = document.getElementById('c-out-warn');
+  if (!warnEl && rrRow) {
+    warnEl = document.createElement('div');
+    warnEl.id = 'c-out-warn';
+    warnEl.style.cssText = 'color:var(--amber,#E0A23C);font-size:12px;margin-top:8px;';
+    rrRow.parentNode.insertBefore(warnEl, rrRow.nextSibling);
+  }
+  if (warnEl) warnEl.textContent = warn;
 
   document.getElementById('c-out-lots').textContent = out.lots !== null ? fmtNum(out.lots, 2) : '—';
   document.getElementById('c-out-units').textContent = out.units !== null ? fmtNum(out.units, 0) : '—';
@@ -2891,6 +2956,10 @@ function xlsxDatesToText(sheet) {
 }
 
 function handleXlsxFile(file) {
+  if (typeof XLSX === 'undefined') {
+    toast('Libreria XLSX non caricata (bloccata da estensione o rete): ricarica la pagina oppure usa un file CSV.', true);
+    return;
+  }
   const reader = new FileReader();
   reader.onload = (e) => {
     let workbook;
@@ -3218,6 +3287,8 @@ async function runCsvImportInner(mode) {
 
   let imported = 0;
   let importedMovements = 0;
+  let skippedMovements = 0;
+  let skippedDuplicates = 0;
   csvRows.forEach(row => {
     if (isBalanceRow(row)) {
       const rawAmount = profitColIdx !== -1 ? row[profitColIdx] : '';
@@ -3225,11 +3296,19 @@ async function runCsvImportInner(mode) {
       if (isNaN(amount) || amount === 0) return; // niente importo utilizzabile, riga saltata
       const rawDate = (closeDateColIdx !== -1 && row[closeDateColIdx]) ? row[closeDateColIdx] : (openDateColIdx !== -1 ? row[openDateColIdx] : '');
       const d = parseFlexibleDate(rawDate);
+      // Senza data valida la riga viene saltata (prima finiva con la data di oggi e
+      // falsava curva equity e drawdown).
+      if (!d) { skippedMovements++; return; }
+      // Se il file dice esplicitamente prelievo/deposito vale la parola, non il segno.
+      const kw = (row[directionColIdx] || '').trim();
+      let mType = amount >= 0 ? 'DEPOSIT' : 'WITHDRAW';
+      if (/^(withdraw|prelievo)/i.test(kw)) mType = 'WITHDRAW';
+      else if (/^(deposit|versamento)/i.test(kw)) mType = 'DEPOSIT';
       newMovements.push({
         id: uid(),
-        type: amount >= 0 ? 'DEPOSIT' : 'WITHDRAW',
+        type: mType,
         amount: Math.abs(amount),
-        date: (d ? d : new Date()).toISOString(),
+        date: d.toISOString(),
         note: notesColIdx !== -1 ? (row[notesColIdx] || '') : '',
         source: 'import',
       });
@@ -3255,6 +3334,9 @@ async function runCsvImportInner(mode) {
       }
     });
     if (!t.instrument) return;
+    // Con una sola colonna data, la chiusura coincide con l'apertura: senza closeDate
+    // il trade sarebbe invisibile a tutte le statistiche.
+    if (!t.closeDate && t.openDate) t.closeDate = t.openDate;
     if (t.profit === undefined || t.profit === null) {
       const computed = calcTradeProfit(t);
       if (computed !== null) t.profit = computed;
@@ -3272,8 +3354,34 @@ async function runCsvImportInner(mode) {
     STATE.trades = STATE.trades.filter(t => t.source !== 'import');
     STATE.movements = STATE.movements.filter(m => m.source !== 'import');
   }
-  newTrades.forEach(t => STATE.trades.push(t));
-  newMovements.forEach(m => STATE.movements.push(m));
+
+  // Anti-duplicati: le righe identiche a operazioni/movimenti già presenti vengono
+  // saltate (conteggio per chiave, così righe realmente identiche nello stesso file
+  // restano tutte se non esistono già).
+  const tradeKey = (t) => [t.instrument, t.direction, t.openDate || '', t.closeDate || '',
+    t.lots ?? '', t.entryPrice ?? '', t.exitPrice ?? '', t.profit ?? ''].join('|');
+  const moveKey = (m) => [m.type, m.amount, m.date].join('|');
+  const dedupAgainst = (existing, incoming, keyFn) => {
+    const counts = new Map();
+    existing.forEach(x => { const k = keyFn(x); counts.set(k, (counts.get(k) || 0) + 1); });
+    const kept = [];
+    incoming.forEach(x => {
+      const k = keyFn(x);
+      if (counts.get(k) > 0) { counts.set(k, counts.get(k) - 1); skippedDuplicates++; }
+      else kept.push(x);
+    });
+    return kept;
+  };
+  const freshTrades = dedupAgainst(STATE.trades, newTrades, tradeKey);
+  const freshMovements = dedupAgainst(STATE.movements, newMovements, moveKey);
+  imported = freshTrades.length;
+  importedMovements = freshMovements.length;
+  if (mode !== 'replace' && imported + importedMovements === 0) {
+    toast(`Nessuna nuova operazione: le ${skippedDuplicates} righe del file sono già presenti nel diario.`, true);
+    return;
+  }
+  freshTrades.forEach(t => STATE.trades.push(t));
+  freshMovements.forEach(m => STATE.movements.push(m));
 
   // In "Aggiungi" il capitale iniziale già impostato non si tocca: quello del file
   // è il saldo prima della riga più vecchia del file, e sovrascriverlo contava
@@ -3298,6 +3406,8 @@ async function runCsvImportInner(mode) {
   if (importedMovements) parts.push(`${importedMovements} movimenti (depositi/prelievi) importati`);
   if (capitalApplied) parts.push(`capitale iniziale aggiornato a ${fmtMoney(importedCapital)}`);
   if (mode === 'replace') parts.push('import precedenti sostituiti');
+  if (skippedDuplicates) parts.push(`${skippedDuplicates} già presenti, saltate`);
+  if (skippedMovements) parts.push(`${skippedMovements} movimenti senza data valida saltati`);
   toast(parts.join(' · '));
   showView('registro');
 }
@@ -4015,11 +4125,22 @@ function normalizeState() {
 
   // migrate: add newly-introduced default instruments that aren't already present,
   // without touching user edits to existing ones
+  // STATE.seededInstruments ricorda quali default sono già stati offerti all'utente:
+  // un default che l'utente ha cancellato non viene più reinserito; solo i default
+  // davvero nuovi (mai visti) vengono aggiunti.
   const existingNames = new Set(STATE.instruments.map(i => i.name.toUpperCase()));
-  const missing = defaultInstruments().filter(i => !existingNames.has(i.name.toUpperCase()));
+  const allDefaults = defaultInstruments();
+  const firstRun = !Array.isArray(STATE.seededInstruments);
+  const seeded = new Set(firstRun ? [] : STATE.seededInstruments);
+  const missing = allDefaults.filter(i => {
+    const n = i.name.toUpperCase();
+    return !existingNames.has(n) && (firstRun || !seeded.has(n));
+  });
   if (missing.length) {
     STATE.instruments = STATE.instruments.concat(missing);
   }
+  allDefaults.forEach(i => seeded.add(i.name.toUpperCase()));
+  STATE.seededInstruments = Array.from(seeded);
   return missing.length > 0;
 }
 
@@ -4131,7 +4252,7 @@ async function deleteCurrentAccount() {
   normalizeState();
 
   if (Storage._wrapperCache) Storage._wrapperCache.currentAccountId = nextId;
-  await Storage._saveWrapper(Storage._wrapperCache);
+  const savedOk = await Storage._saveWrapper(Storage._wrapperCache);
 
   populateInstrumentSelects();
   populateStrategyDatalist();
@@ -4141,7 +4262,8 @@ async function deleteCurrentAccount() {
   document.getElementById('badge-open').textContent = String(openTrades().length);
   renderAccountSwitcher();
   showView('dashboard');
-  toast('Conto eliminato.');
+  if (savedOk === false) toast('Conto rimosso solo in memoria: il salvataggio NON è riuscito. Ricarica la pagina prima di fare altro.', true);
+  else toast('Conto eliminato.');
 }
 
 const accountSwitcherEl = document.getElementById('account-switcher');

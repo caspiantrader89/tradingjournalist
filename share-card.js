@@ -405,6 +405,13 @@
     const pctBtn = document.getElementById('share-mode-percent');
     if (curBtn) { curBtn.classList.toggle('btn-primary', shareMode === 'currency'); curBtn.classList.toggle('btn-ghost', shareMode !== 'currency'); }
     if (pctBtn) { pctBtn.classList.toggle('btn-primary', shareMode === 'percent'); pctBtn.classList.toggle('btn-ghost', shareMode !== 'percent'); }
+    // Senza capitale iniziale le percentuali non sono calcolabili: lo diciamo,
+    // invece di mostrare importi in valuta come se il toggle fosse rotto.
+    const shareMsg = document.getElementById('share-card-msg');
+    if (shareMsg) {
+      const noBase = shareMode === 'percent' && typeof pctBase === 'function' && !pctBase();
+      shareMsg.textContent = noBase ? 'Per le percentuali serve il capitale iniziale (sezione Conto): per ora gli importi restano in valuta.' : '';
+    }
     render();
   }
 
