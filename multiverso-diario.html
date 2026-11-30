@@ -188,8 +188,8 @@ function draw(ht){
   bins.forEach(function(c,i){var ya=Y(mn+i*bw),yb=Y(mn+(i+1)*bw),w=c/mb*(hw-8);ctx.fillStyle='hsl('+(188+i/(B-1)*150)+',85%,'+(glow?62:52)+'%)';ctx.globalAlpha=.85;ctx.fillRect(x0,yb+1,w,Math.max(1,ya-yb-2));ctx.globalAlpha=1});
   ctx.fillStyle=css('--mute');ctx.textAlign='left';ctx.textBaseline='top';ctx.fillText('finali',x0,m.t+ph+8);
 }
-function hv(ev){if(!S)return;var rc=cv.getBoundingClientRect(),t=Math.round((ev.clientX-rc.left-G.m.l)/G.m.pw*0+(ev.clientX-rc.left-G.m.l)/G.pw*S.P.n);
-  if(t<0||t>S.P.n){tip.style.display='none';draw();return}
+function hv(ev){if(!S)return;var rc=cv.getBoundingClientRect(),t=Math.round((ev.clientX-rc.left-G.m.l)/G.pw*S.P.n);
+  if(!isFinite(t)||t<0||t>S.P.n){tip.style.display='none';draw();return}
   draw(t);var v=S.lines.map(function(a){return a[t]}).sort(function(a,b){return a-b}),q=function(p){return v[Math.round(p*(v.length-1))]};
   tip.innerHTML='<b>Trade '+t+'</b><br>media '+fmt(S.mean[t])+' '+CUR+'<br>5° perc. '+fmt(q(.05))+' '+CUR+'<br>95° perc. '+fmt(q(.95))+' '+CUR;tip.style.display='block';
   var tx=G.X(t)+12;if(tx+tip.offsetWidth>G.W-4)tx=G.X(t)-tip.offsetWidth-12;tip.style.left=tx+'px';tip.style.top='14px'}
@@ -224,8 +224,8 @@ sim();
 <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js"></script>
-<script src="firebase-config.js?v=20261129c"></script>
-<script src="cookie-consent.js?v=20261129c"></script>
-<script src="multiverso-data.js?v=20261129c"></script>
+<script src="firebase-config.js?v=20261130a"></script>
+<script src="cookie-consent.js?v=20261130a"></script>
+<script src="multiverso-data.js?v=20261130a"></script>
 </body>
 </html>

@@ -1,0 +1,58 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isOwner(userId) {
+      return request.auth != null && request.auth.uid == userId;
+    }
+    function isVerified() {
+      return request.auth.token.email_verified == true;
+    }
+    // campo assente, null oppure stringa non troppo lunga
+    function okStr(f) {
+      return !(f in request.resource.data)
+        || request.resource.data[f] == null
+        || (request.resource.data[f] is string && request.resource.data[f].size() <= 200);
+    }
+    function userKeys() {
+      return ['email','nome','cognome','paese','esperienzaTrading','comeCiHaConosciuto',
+              'createdAt','ageConfirmed','ageConfirmedAt','termsAccepted','termsAcceptedAt',
+              'consentVersion','marketingConsent','marketingConsentAt'];
+    }
+
+    // Profilo: scrivibile anche prima della verifica email (serve alla registrazione),
+    // ma solo con i campi previsti e dimensioni limitate (anti-abuso).
+    match /users/{userId} {
+      allow read, delete: if isOwner(userId);
+      allow create: if isOwner(userId)
+        && request.resource.data.keys().hasOnly(userKeys())
+        && okStr('email') && okStr('nome') && okStr('cognome')
+        && okStr('paese') && okStr('esperienzaTrading') && okStr('comeCiHaConosciuto');
+      allow update: if isOwner(userId)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(userKeys())
+        && okStr('email') && okStr('nome') && okStr('cognome')
+        && okStr('paese') && okStr('esperienzaTrading') && okStr('comeCiHaConosciuto');
+    }
+
+    match /journals/{userId} {
+      allow read: if isOwner(userId);
+      allow create, update: if isOwner(userId) && isVerified();
+      allow delete: if isOwner(userId);
+    }
+
+    // Consensi: lo storico può solo crescere e le voci esistenti non si modificano.
+    match /consents/{userId} {
+      allow read: if isOwner(userId);
+      allow create: if isOwner(userId);
+      allow update: if isOwner(userId)
+        && request.resource.data.get('history', []).size() >= resource.data.get('history', []).size()
+        && request.resource.data.get('history', [])[0:resource.data.get('history', []).size()]
+           == resource.data.get('history', []);
+      allow delete: if false;
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

@@ -1,29 +1,29 @@
-# Modifiche applicate
+# Correzioni e limiti noti
 
-## Percentuali / valuta (toggle € ↔ %)
-- `pctBase()`: se il capitale iniziale è 0 usa il primo deposito registrato come base.
-- Se non esiste nessuna base: avviso in dashboard (con pulsante "Imposta capitale iniziale"),
-  toast alla pressione del toggle e messaggio nella share card. Prima i valori restavano
-  in valuta senza spiegazione.
-- La share card ("money shot") usa la stessa base e lo stesso fallback.
+## 2026-11-30 (v1.3.1) — coperto da `tests/`
+- **Modifica trade**: profitto ricalcolato se cambiano prezzi/lotti/strumento/direzione e il profitto non è stato toccato a mano.
+  Guardia contro la modifica di un trade non più esistente (prima scriveva `trades[-1]`).
+- **Checklist**: % calcolata sui punti della strategia (prima: solo quelli toccati, 1 su 5 = 100%).
+  Le spunte seguono il testo del punto se la checklist viene modificata; non passano a un'altra strategia cambiandola nel form.
+- **Strategie**: rinomina propaga ai trade; nomi univoci (case-insensitive).
+- **Import CSV**: numeri nudi non più date ("45678" → anno 45678); anni fuori 1990–2100 rifiutati;
+  `parseNum` rifiuta "1.5.5" e "12abc" (ammette solo unità/valute note: USD, EUR, USDT, %, …);
+  stile date mm/gg dedotto dal file; righe terminate da `\r`; separatore = il più frequente in intestazione;
+  strumenti ricondotti all'anagrafica ignorando maiuscole, con avviso per quelli mancanti.
+- **Statistiche**: `monthlyPL` e `weekdayPL` ignorano date non valide.
+- **Salvataggio**: `_pending` non resta "in sospeso" se un job viene scartato.
+- **Multiverso**: tooltip del grafico (calcolo `NaN` → `TypeError`).
+- **Repo**: aggiunto `firestore.rules`; rimossi `devtools-block.js` (non usato), `chart.min.js` (duplicato di `tj-chart.js`) e la vecchia patch;
+  SheetJS caricato con `defer`; cache busting `?v=20261130a`.
 
-## Import CSV
-- Anti-duplicati in "Aggiungi" (righe già presenti saltate e conteggiate).
-- Una sola colonna data: closeDate = openDate (i trade non spariscono più dalle statistiche).
-- Movimenti con data non leggibile saltati (prima: data di oggi); "Withdraw" = prelievo.
+## Precedenti (resoconto del vecchio file)
+- Percentuali/valuta con base da primo deposito, import anti-duplicati, strumenti di default non reinseriti,
+  eliminazione conto con segnalazione errori, calcolatore con avvisi SL/TP e lotti per difetto, ecc.
 
-## Altro
-- Strumenti di default cancellati non tornano più (seededInstruments).
-- Default indici: 1 punto = 1 $ per lotto (solo per strumenti nuovi).
-- Eliminazione conto: segnala se il salvataggio fallisce.
-- Calcolatore: avvisi SL/TP dal lato sbagliato, lotti arrotondati per difetto (con tolleranza float).
-- Import XLSX: messaggio corretto se la libreria non carica.
-- Rimossi file orfani (devtools-block.js, chart.min.js); Multiverso.html -> redirect.
-- Nuovo `firestore.rules` (da pubblicare: `firebase deploy --only firestore:rules`).
-  Provarlo prima in Rules Playground / emulatore.
-
-## NON risolti (richiedono decisioni/test su dati reali)
-- Documento unico `journals/{uid}` con limite Firestore di 1 MiB.
-- Nessuna conversione di valuta tra strumento e conto.
-
-`tradejournalist-fixes.patch` = diff completo rispetto al commit originale (`git apply`).
+## NON risolti
+- **Documento unico `journals/{uid}`** con limite Firestore di 1 MiB (circa 3.000 trade). Serve spostare i trade in una
+  sottocollezione: modifica strutturale da fare con una migrazione e test su dati reali.
+- Nessuna conversione di valuta tra strumento e conto (il "valore per lotto" va inserito già in valuta conto).
+- Import CSV: gli strumenti sconosciuti non vengono creati in automatico (si segnalano).
+- SheetJS da `cdn.sheetjs.com` senza SRI (non si può calcolare l'hash da questo ambiente): meglio self-hosting.
+- Google Fonts caricati da terze parti senza passare dal banner cookie; `registrazione.html` non carica `cookie-consent.js`.

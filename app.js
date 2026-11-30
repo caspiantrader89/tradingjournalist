@@ -78,7 +78,10 @@ const Storage = {
   },
 
   async _commit(owner, json) {
-    if (!this._ready || this._uid !== owner) return false;
+    if (!this._ready || this._uid !== owner) {
+      if (this._uid === owner && this._pending > 0) this._pending--; // il job è finito: non lasciarlo "in sospeso"
+      return false;
+    }
     const size = new Blob([json]).size;
     try {
       if (this.conflict) throw Object.assign(new Error('conflict'), { tjConflict: true });
@@ -341,6 +344,8 @@ function detectNumberStyle(rows) {
 function parseNum(v) {
   if (typeof v === 'number') return v;
   let s = String(v === undefined || v === null ? '' : v).replace(/[\s\u00a0\u202f'€$£]/g, '').replace(/\u2212/g, '-');
+  // unità/codici valuta attaccati al numero ("100USD", "12%") si ignorano; altro testo = non è un numero
+  s = s.replace(/^(USDT|USDC|BUSD|USD|EUR|GBP|BTC|ETH)(?=[-+(]?\d)/i, '').replace(/(?<=\d|\))(USDT|USDC|BUSD|USD|EUR|GBP|BTC|ETH|PIPS?|PTS|%)$/i, '');
   if (!s) return NaN;
   let negative = false;
   const acc = s.match(/^\((.+)\)$/);          // negativo contabile
@@ -353,10 +358,16 @@ function parseNum(v) {
   } else if (lastComma !== -1 && lastDot !== -1) {
     s = lastComma > lastDot ? s.replace(/\./g, '').replace(',', '.') : s.replace(/,/g, '');
   } else if (lastComma !== -1) {
-    s = s.indexOf(',') !== lastComma ? s.replace(/,/g, '') : s.replace(',', '.');
+    if (s.indexOf(',') !== lastComma) {
+      if (!/^[-+]?\d{1,3}(,\d{3})+$/.test(s)) return NaN;
+      s = s.replace(/,/g, '');
+    } else s = s.replace(',', '.');
   } else if (lastDot !== -1 && s.indexOf('.') !== lastDot) {
+    if (!/^[-+]?\d{1,3}(\.\d{3})+$/.test(s)) return NaN;
     s = s.replace(/\./g, '');
   }
+  // Valore strettamente numerico: "1.5.5" o "12abc" non vengono più letti come 155 / 12.
+  if (!/^[-+]?(\d+\.?\d*|\.\d+)(e[-+]?\d+)?$/i.test(s)) return NaN;
   const x = parseFloat(s);
   return negative ? -x : x;
 }
@@ -369,7 +380,8 @@ function detectDelimiter(text) {
     else if (!quoted && (ch === '\n' || ch === '\r')) break;
     else if (!quoted && ch in counts) counts[ch]++;
   }
-  if (counts[';'] > 0) return ';';
+  // vince il separatore più frequente nell'intestazione; a parità si preferisce ; poi tab
+  if (counts[';'] >= counts[','] && counts[';'] >= counts['\t'] && counts[';'] > 0) return ';';
   return counts['\t'] > counts[','] ? '\t' : ',';
 }
 
@@ -390,7 +402,8 @@ function splitCsv(text) {
     } else if (ch === '"' && field.trim() === '') { quoted = true; field = ''; }
     else if (ch === delim) endField();
     else if (ch === '\n') endRow();
-    else if (ch !== '\r') field += ch;
+    else if (ch === '\r') { if (src[i + 1] !== '\n') endRow(); } // CR da solo = fine riga (CSV "Macintosh")
+    else field += ch;
   }
   if (quoted) {
     // file malformato: meglio rifiutarlo che importarne solo una parte
@@ -473,6 +486,14 @@ const CHANGELOG = [
     'Import CSV: riconosce il formato numerico del file (es. "1,234" = 1234 nei file con punto decimale), i negativi tra parentesi e rifiuta date inesistenti (es. 31/02).',
     'Date dei movimenti di conto lette come data locale, senza slittare di un giorno.',
     'Il valore 0 nei campi % rischio e nelle tolleranze delle strategie non viene più scartato.'
+  ]},
+  { version: '1.3.1', date: '2026-11-30', notes: [
+    'Modifica trade: se cambi prezzi, lotti, strumento o direzione, il profitto viene ricalcolato (se non l\'hai modificato a mano).',
+    'Checklist strategia: la % è ora calcolata sui punti della strategia; le spunte non si perdono più se modifichi la checklist, e non passano da una strategia all\'altra.',
+    'Strategie: i trade seguono la strategia quando la rinomini; non si possono creare due strategie con lo stesso nome.',
+    'Import CSV: numeri nudi non più letti come date, valori numerici non validi rifiutati, date mm/gg riconosciute dal file, file con fine riga \\r, strumenti scritti in minuscolo ricondotti all\'anagrafica con avviso per quelli mancanti.',
+    'Statistiche mensili e per giorno: ignorate le date non valide.',
+    'Multiverso: corretto il tooltip del grafico.'
   ]},
 ];
 
@@ -1002,6 +1023,7 @@ function monthlyPL(trades) {
   const map = new Map();
   (trades || closedTrades()).forEach(t => {
     const d = new Date(t.closeDate);
+    if (isNaN(d)) return;
     const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
     map.set(key, (map.get(key) || 0) + (t.profit || 0));
   });
@@ -1024,12 +1046,27 @@ function perInstrumentStats(allTrades) {
   }).sort((a, b) => b.rendimento - a.rendimento);
 }
 
+// % di punti della checklist della strategia spuntati. Il denominatore è il numero di
+// punti DELLA STRATEGIA (prima si dividevano solo quelli toccati: 1 su 5 = 100%).
 function checklistCompletionPct(t) {
   if (!t.checklist || !Object.keys(t.checklist).length) return null;
+  const strat = findStrategyByName(t.strategy);
+  if (strat && strat.checklist && strat.checklist.length) {
+    const total = strat.checklist.length;
+    let done = 0;
+    for (let i = 0; i < total; i++) if (t.checklist[i]) done++;
+    return (done / total) * 100;
+  }
+  // strategia eliminata/rinominata a mano: ripiego sui soli punti salvati
   const vals = Object.values(t.checklist);
   if (!vals.length) return null;
-  const done = vals.filter(Boolean).length;
-  return (done / vals.length) * 100;
+  return (vals.filter(Boolean).length / vals.length) * 100;
+}
+
+function normStrategyName(n) { return String(n || '').trim().toLowerCase(); }
+function findStrategyByName(name) {
+  const k = normStrategyName(name);
+  return k ? STATE.strategies.find(s => normStrategyName(s.name) === k) : null;
 }
 
 function perStrategyStats(allTrades) {
@@ -1051,6 +1088,7 @@ function weekdayPL(trades) {
   const totals = [0, 0, 0, 0, 0, 0, 0];
   (trades || closedTrades()).forEach(t => {
     const d = new Date(t.closeDate);
+    if (isNaN(d)) return;
     totals[d.getDay()] += (t.profit || 0);
   });
   // reorder Mon..Sun
@@ -2026,6 +2064,7 @@ document.getElementById('btn-add-strategy').addEventListener('click', () => {
   document.getElementById('confirm-save-strategy').onclick = async () => {
     const data = readStrategyModal();
     if (!data.name) { toast('Inserisci un nome per la strategia', true); return; }
+    if (findStrategyByName(data.name)) { toast('Esiste già una strategia con questo nome', true); return; }
     STATE.strategies.push({ id: uid(), ...data });
     await Storage.save(STATE);
     closeModal();
@@ -2042,7 +2081,27 @@ window.editStrategy = function (id) {
   document.getElementById('confirm-save-strategy').onclick = async () => {
     const data = readStrategyModal();
     if (!data.name) { toast('Inserisci un nome per la strategia', true); return; }
+    if (STATE.strategies.some(x => x.id !== s.id && normStrategyName(x.name) === normStrategyName(data.name))) {
+      toast('Esiste già una strategia con questo nome', true); return;
+    }
+    const oldName = s.name;
+    const oldChecklist = (s.checklist || []).slice();
     Object.assign(s, data);
+    // i trade puntano alla strategia per nome: si aggiornano al rinomina (come per gli strumenti)
+    // e le spunte della checklist seguono il testo dei punti, non la loro posizione.
+    STATE.trades.forEach(t => {
+      if (normStrategyName(t.strategy) !== normStrategyName(oldName)) return;
+      t.strategy = s.name;
+      if (t.checklist && Object.keys(t.checklist).length) {
+        const used = new Set();
+        const remapped = {};
+        s.checklist.forEach((txt, ni) => {
+          const oi = oldChecklist.findIndex((o, i) => o === txt && !used.has(i));
+          if (oi !== -1) { used.add(oi); if (t.checklist[oi] !== undefined) remapped[ni] = !!t.checklist[oi]; }
+        });
+        t.checklist = remapped;
+      }
+    });
     await Storage.save(STATE);
     closeModal();
     renderStrategie();
@@ -2200,10 +2259,31 @@ function buildValidDate(y, mo, d, h, mi, s) {
   return dt;
 }
 
+// Ordine giorno/mese del file in import ('dmy' | 'mdy' | null = non determinabile).
+let DATE_STYLE = null;
+
+function detectDateStyle(rows) {
+  let dmy = 0, mdy = 0;
+  const re = /^(\d{1,2})[\/\-.](\d{1,2})[\/\-.](\d{2,4})(?:[ T]\d{1,2}:\d{2}(?::\d{2})?)?$/;
+  (rows || []).forEach(row => (row || []).forEach(cell => {
+    if (typeof cell !== 'string') return;
+    const m = re.exec(cell.trim());
+    if (!m) return;
+    const a = +m[1], b = +m[2];
+    if (a > 12 && b <= 12) dmy++;
+    else if (b > 12 && a <= 12) mdy++;
+  }));
+  if (dmy && !mdy) return 'dmy';
+  if (mdy && !dmy) return 'mdy';
+  return null;
+}
+
 function parseFlexibleDate(raw) {
   if (raw === null || raw === undefined) return null;
   const s = String(raw).trim();
   if (!s) return null;
+  // Un numero nudo ("12", "45678", seriale Excel) non è una data: new Date() lo leggerebbe come anno/mese casuale.
+  if (/^[\d.,\s]+$/.test(s)) return null;
 
   // yyyy-mm-dd / yyyy.mm.dd / yyyy/mm/dd, optional time — ISO and MetaTrader (MT4/MT5) style
   let m = s.match(/^(\d{4})[\/\-.](\d{1,2})[\/\-.](\d{1,2})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2}))?)?$/);
@@ -2226,13 +2306,17 @@ function parseFlexibleDate(raw) {
       // dd/mm already fine (day > 12 means it's definitely the day)
     } else if (mm > 12 && dd <= 12) {
       [dd, mm] = [mm, dd]; // was actually mm/dd/yyyy
+    } else if (dd <= 12 && mm <= 12 && DATE_STYLE === 'mdy') {
+      [dd, mm] = [mm, dd]; // file con altre date inequivocabilmente mm/dd: stessa convenzione anche qui
     }
     return buildValidDate(yyyy, mm, dd, hh, min, sec);
   }
 
   // Fallback: let the browser try (covers e.g. "Aug 23 2026" etc.)
   const d = new Date(s);
-  return isNaN(d.getTime()) ? null : d;
+  if (isNaN(d.getTime())) return null;
+  const y = d.getFullYear();
+  return (y >= 1990 && y <= 2100) ? d : null; // anni assurdi = valore non riconosciuto
 }
 
 function parseCsv(text) {
@@ -3243,7 +3327,8 @@ document.getElementById('btn-confirm-import').addEventListener('click', () => {
 
 async function runCsvImport(mode) {
   NUM_STYLE = detectNumberStyle(csvRows);
-  try { return await runCsvImportInner(mode); } finally { NUM_STYLE = null; }
+  DATE_STYLE = detectDateStyle(csvRows);
+  try { return await runCsvImportInner(mode); } finally { NUM_STYLE = null; DATE_STYLE = null; }
 }
 
 async function runCsvImportInner(mode) {
@@ -3289,6 +3374,7 @@ async function runCsvImportInner(mode) {
   let importedMovements = 0;
   let skippedMovements = 0;
   let skippedDuplicates = 0;
+  const unknownInstruments = new Set();
   csvRows.forEach(row => {
     if (isBalanceRow(row)) {
       const rawAmount = profitColIdx !== -1 ? row[profitColIdx] : '';
@@ -3334,6 +3420,10 @@ async function runCsvImportInner(mode) {
       }
     });
     if (!t.instrument) return;
+    // stesso strumento dell'anagrafica anche se il file lo scrive in minuscolo/con spazi
+    t.instrument = String(t.instrument).trim();
+    const known = STATE.instruments.find(i => i.name.toUpperCase() === t.instrument.toUpperCase());
+    if (known) t.instrument = known.name; else unknownInstruments.add(t.instrument);
     // Con una sola colonna data, la chiusura coincide con l'apertura: senza closeDate
     // il trade sarebbe invisibile a tutte le statistiche.
     if (!t.closeDate && t.openDate) t.closeDate = t.openDate;
@@ -3408,6 +3498,10 @@ async function runCsvImportInner(mode) {
   if (mode === 'replace') parts.push('import precedenti sostituiti');
   if (skippedDuplicates) parts.push(`${skippedDuplicates} già presenti, saltate`);
   if (skippedMovements) parts.push(`${skippedMovements} movimenti senza data valida saltati`);
+  if (unknownInstruments.size) {
+    const list = Array.from(unknownInstruments).slice(0, 5).join(', ') + (unknownInstruments.size > 5 ? '…' : '');
+    parts.push(`${unknownInstruments.size} strumenti non in anagrafica (${list}): aggiungili in Strumenti per avere R e profitto automatico`);
+  }
   toast(parts.join(' · '));
   showView('registro');
 }
@@ -3506,10 +3600,12 @@ document.querySelectorAll('[data-goto]').forEach(btn => {
 
 let editingTradeId = null;
 let currentChecklistState = {};
+let checklistForStrategy = ''; // id della strategia a cui si riferiscono le spunte correnti del form
 
 function resetTradeForm() {
   editingTradeId = null;
   currentChecklistState = {};
+  checklistForStrategy = '';
   document.getElementById('trade-form-title').textContent = 'Nuovo trade';
   document.getElementById('trade-form').reset();
   setSeg('seg-direction', 'BUY');
@@ -3571,7 +3667,10 @@ document.getElementById('f-strategy').addEventListener('change', updateChecklist
 
 function updateChecklistBox() {
   const name = document.getElementById('f-strategy').value.trim();
-  const strat = STATE.strategies.find(s => s.name.toLowerCase() === name.toLowerCase());
+  const strat = findStrategyByName(name);
+  // cambiando strategia le spunte della precedente non valgono per la nuova
+  const stratKey = strat ? strat.id : '';
+  if (stratKey !== checklistForStrategy) { currentChecklistState = {}; checklistForStrategy = stratKey; }
   const box = document.getElementById('f-checklist-box');
   if (!strat || !strat.checklist || !strat.checklist.length) {
     box.innerHTML = `<div class="checklist-empty">Nessuna checklist per questa strategia. Selezionane una definita in "Strategie" per vederla qui.</div>`;
@@ -3645,6 +3744,8 @@ function fillTradeForm(t) {
   document.getElementById('f-notes').value = t.notes || '';
   setFlagSwatch(t.flag || '');
   currentChecklistState = { ...(t.checklist || {}) };
+  const fs = findStrategyByName(t.strategy);
+  checklistForStrategy = fs ? fs.id : '';
   updateChecklistBox();
   updateRDisplay();
 }
@@ -3664,8 +3765,21 @@ document.getElementById('trade-form').addEventListener('submit', async (e) => {
   }
   if (editingTradeId) {
     const idx = STATE.trades.findIndex(t => t.id === editingTradeId);
-    STATE.trades[idx] = { ...STATE.trades[idx], ...data };
-    toast('Trade aggiornato');
+    if (idx === -1) { toast('Questo trade non esiste più (eliminato da un\'altra scheda?). Ricarica la pagina.', true); return; }
+    const old = STATE.trades[idx];
+    // Se sono cambiati strumento/direzione/lotti/prezzi ma il profitto è rimasto quello di prima
+    // (non toccato a mano), è ormai vecchio: lo si ricalcola dai nuovi dati.
+    let recalculated = false;
+    if (data.status === 'CLOSED') {
+      const inputsChanged = ['instrument', 'direction', 'lots', 'entryPrice', 'exitPrice'].some(k => old[k] !== data[k]);
+      const profitUntouched = (old.profit ?? null) === (data.profit ?? null);
+      if (inputsChanged && profitUntouched) {
+        const computed = calcTradeProfit(data);
+        if (computed !== null) { data.profit = Math.round(computed * 100) / 100; recalculated = true; }
+      }
+    }
+    STATE.trades[idx] = { ...old, ...data };
+    toast(recalculated ? 'Trade aggiornato · profitto ricalcolato dai nuovi prezzi' : 'Trade aggiornato');
   } else {
     STATE.trades.push({ id: uid(), ...data });
     toast('Trade salvato');
